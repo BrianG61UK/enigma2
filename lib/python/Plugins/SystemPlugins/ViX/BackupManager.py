@@ -79,17 +79,11 @@ config.backupmanager.number_to_keep = ConfigNumber(default=0)
 
 
 def BackupManagerautostart(reason, session=None, **kwargs):
-	"""called with reason=1 to during /sbin/shutdown.sysvinit, with reason=0 at startup?"""
+	"""called at session start"""
 	global autoBackupManagerTimer
-	if reason == 0:
-		print("[BackupManager] AutoStart Enabled")
-		if session is not None:
-			if autoBackupManagerTimer is None:
-				autoBackupManagerTimer = AutoBackupManagerTimer(session)
-	else:
-		if autoBackupManagerTimer is not None:
-			print("[BackupManager] Stop")
-			autoBackupManagerTimer.stop()
+	print("[BackupManager] AutoStart Enabled")
+	if session is not None and autoBackupManagerTimer is None:
+		autoBackupManagerTimer = AutoBackupManagerTimer(session)
 
 
 BackupTime = 0
@@ -150,6 +144,7 @@ class VIXBackupManager(Screen):
 		self.BackupRunning = False
 		self.restoreOutcome = None
 		self.BackupDirectory = " "
+		self.backupFiles = None  # the files in the backup folder when the list was built
 		self.onChangedEntry = []
 		self["list"] = MenuList([])
 		self.populate_List()
@@ -186,7 +181,17 @@ class VIXBackupManager(Screen):
 				self.BackupRunning = True
 		self["key_green"].text = _("View progress") if self.BackupRunning else _("New backup")
 		self.activityTimer.startLongTimer(5)
-		self.populate_List()
+		if self.backupFilesChanged():
+			self.populate_List()
+
+	def backupFilesChanged(self):  # files added or removed, e.g. by a finished backup or by FTP
+		if self.BackupDirectory == " ":  # no backup location yet
+			return True
+		try:
+			files = sorted(listdir(self.BackupDirectory))
+		except OSError:
+			files = None
+		return files != self.backupFiles
 
 	def getJobName(self, job):
 		return "%s: %s (%d%%)" % (job.getStatustext(), job.name, int(100 * job.progress / float(job.end)))
@@ -208,44 +213,22 @@ class VIXBackupManager(Screen):
 			self.session.open(MessageBox, msg, MessageBox.TYPE_INFO, timeout=15)
 
 	def populate_List(self):
-		# --------------------------------------------------------------------------------------
-		# TO DO:
-		#
-		# As far as I can work out this section is complete nonsense because:
-		# 1) In the case of ConfigSelection, if the value in the settings file is not in
-		#    the "choices" list that value will not be loaded. Instead .value will return
-		#    the default. In a case where "choices" list is zero length .value will return "".
-		#
-		# 2) Any swapping from the value in the settings file to /media/hdd would have been
-		#    done internally inside the ConfigSelection before this code is ever reached.
-		#
-		# So the only time we would see the "Device: None available" message is if "choices"
-		# is zero length. And we would never see the "The chosen location does not exist,
-		# using /media/hdd." message ever. And "Press 'Menu' to select a storage device"
-		# would not be of any help because "Backup location" would not be populated.
-		# --------------------------------------------------------------------------------------
 		self["optionalActions"].setEnabled(False)
-		mount = config.backupmanager.backuplocation.value, path.normpath(config.backupmanager.backuplocation.value)
-		hdd = "/media/hdd/", "/media/hdd"
 		self["key_red"].hide()
 		self["key_green"].hide()
 		self["key_yellow"].hide()
-		if mount not in config.backupmanager.backuplocation.choices.choices and hdd not in config.backupmanager.backuplocation.choices.choices:
+		if not config.backupmanager.backuplocation.choices.choices:  # the location is always one of the choices, unless there are none
 			self["lab1"].setText(_("Device: Press 'Menu' to select a storage device - none available"))
 		else:
-			if mount not in config.backupmanager.backuplocation.choices.choices:
-				config.backupmanager.backuplocation.value = hdd[0]
-				config.backupmanager.backuplocation.save()
-				self["lab1"].setText(_("The chosen location does not exist, using /media/hdd.") + "\n" + _("Select a backup to restore:"))
-			else:
-				s = statvfs(config.backupmanager.backuplocation.value)
-				self["lab1"].setText(_("Device: ") + path.normpath(config.backupmanager.backuplocation.value) + " - " + _("Free space:") + " " + bytesToHumanReadable(s.f_bsize * s.f_bavail) + "\n" + _("Select a backup to restore:"))
+			s = statvfs(config.backupmanager.backuplocation.value)
+			self["lab1"].setText(_("Device: ") + path.normpath(config.backupmanager.backuplocation.value) + " - " + _("Free space:") + " " + bytesToHumanReadable(s.f_bsize * s.f_bavail) + "\n" + _("Select a backup to restore:"))
 			self.BackupDirectory = path.join(config.backupmanager.backuplocation.value, "backup", "")
 			try:
 				if not path.exists(self.BackupDirectory):
 					mkdir(self.BackupDirectory, 0o755)
 				mtimes = []
-				for fil in listdir(self.BackupDirectory):
+				self.backupFiles = sorted(listdir(self.BackupDirectory))
+				for fil in self.backupFiles:
 					if fil.endswith(".tar.gz") and ("vix" in fil.lower() or fil.startswith(defaultprefix)):
 						mtimes.append((fil, fil.startswith(defaultprefix), stat(path.join(self.BackupDirectory, fil)).st_mtime))
 				backups = [x[0] for x in sorted(mtimes, key=lambda x: (x[1], x[2]), reverse=True)]
@@ -260,6 +243,7 @@ class VIXBackupManager(Screen):
 				self["key_green"].show()
 				self["optionalActions"].setEnabled(True)
 			except OSError as err:
+				self.backupFiles = None
 				print("[BackupManager] populate_List:", err)
 				self["lab1"].setText(
 					_("Device: ") + path.normpath(config.backupmanager.backuplocation.value) + "\n" +
@@ -961,6 +945,7 @@ class AutoBackupManagerTimer:
 			self.backupupdate(60)
 
 	def doBackup(self, answer):
+		global BackupTime
 		now = int(time())
 		if answer is False:
 			if config.backupmanager.backupretrycount.value < 2:
@@ -993,6 +978,7 @@ class AutoBackupManagerTimer:
 			sched_t = int(mktime((sched.tm_year, sched.tm_mon, sched.tm_mday, 12, 0, 0, sched.tm_wday, sched.tm_yday, sched.tm_isdst)))
 			config.backupmanager.lastbackup.value = sched_t
 			config.backupmanager.lastbackup.save()
+			self.backupupdate(60)  # set the next backup now, as BackupComplete is not reached when the job fails
 
 
 class BackupFiles(Screen):
@@ -1006,6 +992,7 @@ class BackupFiles(Screen):
 		self.pluginreader = UserInstalledPackages()
 		self.ConsoleB = Console(binary=True)
 		self.backuptype = backuptype
+		self.backupSucceeded = False  # set only when the archive was written and read back
 		self.BackupDevice = config.backupmanager.backuplocation.value
 		print("[BackupManager] Device: " + self.BackupDevice)
 		self.BackupDirectory = path.join(self.BackupDevice, "backup", "")
@@ -1014,6 +1001,7 @@ class BackupFiles(Screen):
 		self.Stage2Completed = False
 		self.Stage3Completed = False
 		self.Stage4Completed = False
+		self.startError = None
 		self.softwareUpdateIcon = False
 
 	def createBackupJob(self):
@@ -1024,7 +1012,7 @@ class BackupFiles(Screen):
 		task.weighting = 1
 
 		task = Components.Task.ConditionTask(job, _("Starting..."), timeoutCount=30)
-		task.check = lambda: self.Stage1Completed
+		task.check = self.checkStage1
 		task.weighting = 1
 
 		task = Components.Task.PythonTask(job, _("Creating list of installed plugins..."))
@@ -1105,9 +1093,14 @@ class BackupFiles(Screen):
 		s = statvfs(self.BackupDevice)
 		free = (s.f_bsize * s.f_bavail) // (1024 * 1024)
 		if int(free) < 50:
-			self.session.open(MessageBox, _("The backup location does not have enough free space."), MessageBox.TYPE_INFO, timeout=10)
+			self.startError = _("The backup location does not have enough free space.")
 		else:
 			self.Stage1Complete()
+
+	def checkStage1(self):
+		if self.startError:  # ends the job, the job manager shows the message
+			raise Exception(self.startError)
+		return self.Stage1Completed
 
 	def Stage1Complete(self):
 		self.Stage1Completed = True
@@ -1182,19 +1175,34 @@ class BackupFiles(Screen):
 		self.ConsoleB.ePopen("tar -T " + BackupFiles.tar_flist + " -czvf " + self.Backupfile, self.Stage4Complete)
 
 	def Stage4Complete(self, result, retval, extra_args):
+		# tar also fails on a listed file that does not exist, so its return code says nothing about the archive: read it back instead
 		if path.exists(self.Backupfile):
-			chmod(self.Backupfile, 0o644)
-			print("[BackupManager] Complete.")
-			remove("/tmp/ExtraInstalledPlugins")
-			self.Stage4Completed = True
+			self.ConsoleB.ePopen(["tar", "tar", "-tzf", self.Backupfile], self.Stage4Checked, [result])
 		else:
-			self.session.openWithCallback(self.BackupComplete, MessageBox, _("Backup failed - e. g. wrong backup destination or no space left on backup device."), MessageBox.TYPE_INFO, timeout=10)
-			print("[BackupManager] Result.", result)
-			print("{BackupManager] Backup failed - e. g. wrong backup destination or no space left on backup device")
+			self.backupFailed(result)
 		try:  # Delete the list of backup files now that it's finished. Ignore any failure here, as there's nothing useful we could do anyway...
 			remove(BackupFiles.tar_flist)
 		except:
 			pass
+
+	def Stage4Checked(self, result, retval, extra_args):
+		if retval == 0:
+			chmod(self.Backupfile, 0o644)
+			print("[BackupManager] Complete.")
+			remove("/tmp/ExtraInstalledPlugins")
+			self.backupSucceeded = True
+			self.Stage4Completed = True
+		else:  # truncated or damaged, e.g. the device is full
+			try:
+				remove(self.Backupfile)
+			except OSError:
+				pass
+			self.backupFailed(extra_args[0])
+
+	def backupFailed(self, result):
+		self.session.openWithCallback(self.BackupComplete, MessageBox, _("Backup failed - e. g. wrong backup destination or no space left on backup device."), MessageBox.TYPE_INFO, timeout=10)
+		print("[BackupManager] Result.", result)
+		print("{BackupManager] Backup failed - e. g. wrong backup destination or no space left on backup device")
 
 	def BackupComplete(self, answer=None):
 		self.Stage1Completed = True
@@ -1237,8 +1245,3 @@ class BackupFiles(Screen):
 						remove(self.BackupDirectory + fil)
 		except Exception as err:
 			print("[BackupManager] BackupComplete: error while pruning", err)
-		if config.backupmanager.schedule.value:
-			atLeast = 60
-			autoBackupManagerTimer.backupupdate(atLeast)
-		else:
-			autoBackupManagerTimer.backupstop()

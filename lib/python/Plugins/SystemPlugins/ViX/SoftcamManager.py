@@ -1,7 +1,7 @@
 import re
-from os import path, makedirs, remove, rename, symlink, mkdir, listdir, unlink
+from os import path, remove, rename, symlink, mkdir, listdir, unlink
 from datetime import datetime
-from time import time, sleep
+from time import sleep
 from enigma import eTimer, eConsoleAppContainer
 
 from Components.ActionMap import ActionMap
@@ -31,6 +31,10 @@ softcamautopoller = None
 
 def processName(cam):  # the kernel only keeps the first 15 characters of a process name
 	return cam[:15]
+
+
+def getCams():
+	return listdir("/usr/softcams") if path.exists("/usr/softcams/") else []
 
 
 def updateExtensions(configElement):
@@ -126,7 +130,7 @@ class VIXSoftcamManager(Screen):
 				"cancel": self.close,
 				"red": self.close,
 				"green": self.keyStart,
-				"yellow": self.getRestartPID,
+				"yellow": self.keyRestart,
 				"blue": self.changeSelectionState,
 				"log": self.showLog,  # KEY_INFO
 				"menu": self.createSetup,
@@ -158,9 +162,7 @@ class VIXSoftcamManager(Screen):
 		self.session.open(Setup, 'vixsoftcammanager', 'SystemPlugins/ViX')
 
 	def selectionChanged(self):
-		cams = []
-		if path.exists("/usr/softcams/"):
-			cams = listdir("/usr/softcams")
+		cams = getCams()
 		SystemInfo["CCcamInstalled"] = False
 		SystemInfo["OScamInstalled"] = False
 		SystemInfo["NcamInstalled"] = False
@@ -189,18 +191,14 @@ class VIXSoftcamManager(Screen):
 				self["key_blue"].setText(_("Disable startup"))
 			else:
 				self["key_blue"].setText(_("Enable startup"))
-			self.saveSelection()
 		desc = _("Active:") + " " + self["activecam"].text
 		for cb in self.onChangedEntry:
 			cb(selcam, desc)
 
 	def changeSelectionState(self):
-		cams = []
-		if path.exists("/usr/softcams/"):
-			cams = listdir("/usr/softcams")
-		if cams:
+		if getCams():
 			self["list"].changeSelectionState()
-			self.selectedFiles = self["list"].getSelectedList()
+			self.saveSelection()
 
 	def saveSelection(self):
 		self.selectedFiles = self["list"].getSelectedList()
@@ -248,132 +246,66 @@ class VIXSoftcamManager(Screen):
 		return processName(cam) in self.activecams or cam in self.activecams
 
 	def keyStart(self):
-		cams = []
-		if path.exists("/usr/softcams/"):
-			cams = listdir("/usr/softcams")
-		if cams:
+		if getCams():
 			self.sel = self["list"].getCurrent()[0]
-			selcam = self.sel[0]
-			if not self.isActive(selcam):
-				if selcam.lower().startswith("cccam"):
-					if not path.exists("/etc/CCcam.cfg"):
-						self.session.open(MessageBox, _("No config files found, please setup CCcam first\nin /etc/CCcam.cfg."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					else:
-						if self.currentactivecam.lower().find("mgcam") < 0:
-							self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-						else:
-							self.session.open(MessageBox, _("CCcam can't run whilst MGcamd is running"), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-				elif selcam.lower().startswith("hypercam"):
-					if not path.exists("/etc/hypercam.cfg"):
-						self.session.open(MessageBox, _("No config files found, please setup Hypercam first\nin /etc/hypercam.cfg."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					else:
-						self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				elif selcam.lower().startswith("oscam"):
-					if not path.exists("/etc/tuxbox/config/oscam.conf"):
-						self.session.open(MessageBox, _("No config files found, please setup Oscam first\nin /etc/tuxbox/config"), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					else:
-						self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				elif selcam.lower().startswith("ncam"):
-					if not path.exists("/etc/tuxbox/config/ncam.conf"):
-						self.session.open(MessageBox, _("No config files found, please setup Ncam first\nin /etc/tuxbox/config"), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					else:
-						self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				elif selcam.lower().startswith("mgcam"):
-					if not path.exists("/var/keys/mg_cfg"):
-						if self.currentactivecam.lower().find("cccam") < 0:
-							self.session.open(MessageBox, _("No config files found, please setup MGcamd first\nin /usr/keys."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-						else:
-							self.session.open(MessageBox, _("MGcamd can't run whilst CCcam is running."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					else:
-						self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				elif selcam.lower().startswith("scam"):
-					self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				elif selcam.lower().startswith("gbox"):
-					if not path.exists("/var/keys/gbox.cfg"):
-						self.session.open(MessageBox, _("No config files found, please setup gbox first\nin /usr/keys."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				else:
-					self.session.open(MessageBox, _("Found non-standard softcam, trying to start, this may fail."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-					self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-			else:
+			if self.isActive(self.sel[0]):
 				self.session.openWithCallback(self.showActivecam, VIXStopCam, self.sel[0])
+			else:
+				self.startCam(self.sel[0])
 
-	def getRestartPID(self):
-		cams = []
-		if path.exists("/usr/softcams/"):
-			cams = listdir("/usr/softcams")
-		if cams:
+	def startCam(self, selcam, restart=False):
+		cam = selcam.lower()
+		message = None
+		if cam.startswith("cccam"):
+			if not path.exists("/etc/CCcam.cfg"):
+				message = _("No config files found, please setup CCcam first\nin /etc/CCcam.cfg.")
+			elif "mgcam" in self.currentactivecam.lower():
+				message = _("CCcam can't run whilst MGcamd is running")
+		elif cam.startswith("hypercam"):
+			if not path.exists("/etc/hypercam.cfg"):
+				message = _("No config files found, please setup Hypercam first\nin /etc/hypercam.cfg.")
+		elif cam.startswith("oscam"):
+			if not path.exists("/etc/tuxbox/config/oscam.conf"):
+				message = _("No config files found, please setup Oscam first\nin /etc/tuxbox/config")
+		elif cam.startswith("ncam"):
+			if not path.exists("/etc/tuxbox/config/ncam.conf"):
+				message = _("No config files found, please setup Ncam first\nin /etc/tuxbox/config")
+		elif cam.startswith("mgcam"):
+			if not path.exists("/var/keys/mg_cfg"):
+				message = _("MGcamd can't run whilst CCcam is running.") if "cccam" in self.currentactivecam.lower() else _("No config files found, please setup MGcamd first\nin /usr/keys.")
+		elif cam.startswith("gbox"):
+			if not path.exists("/var/keys/gbox.cfg"):
+				message = _("No config files found, please setup gbox first\nin /usr/keys.")
+		elif not cam.startswith("scam"):
+			self.session.open(MessageBox, _("Found non-standard softcam, trying to start, this may fail."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
+		if message:
+			self.session.open(MessageBox, message, MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
+		else:
+			self.session.openWithCallback(self.showActivecam, VIXStartCam, selcam, restart)
+
+	def keyRestart(self):
+		if getCams():
 			self.sel = self["list"].getCurrent()[0]
 			selectedcam = self.sel[0]
-			self.Console.ePopen("pidof " + selectedcam, self.keyRestart, selectedcam)
-
-	def keyRestart(self, result, retval, extra_args):
-		selectedcam = extra_args
-		if not self.isActive(selectedcam):
-			return
-		else:
-			if retval == 0:
-				stopcam = result
-				print("[SoftcamManager] Stopping " + selectedcam + " PID " + stopcam.replace("\n", ""))
-				output = open("/tmp/cam.check.log", "a")
-				now = datetime.now()
-				output.write(now.strftime("%Y-%m-%d %H:%M") + ": Stopping: " + selectedcam + "\n")
-				output.close()
-				self.Console.ePopen("kill -9 " + stopcam.replace("\n", ""))
-				sleep(4)
-			else:
-				print("[SoftcamManager] RESULT FAILED: " + result)
-			if selectedcam.lower().startswith("cccam") and path.exists("/etc/CCcam.cfg"):
-				if self.currentactivecam.lower().find("mgcam") < 0:
-					self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-				else:
-					self.session.open(MessageBox, _("CCcam can't run whilst MGcamd is running."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-			elif selectedcam.lower().startswith("cccam") and not path.exists("/etc/CCcam.cfg"):
-				self.session.open(MessageBox, _("No config files found, please setup CCcam first\nin /etc/CCcam.cfg."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-			elif selectedcam.lower().startswith("oscam") and path.exists("/etc/tuxbox/config/oscam.conf"):
-				self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-			elif selectedcam.lower().startswith("oscam") and not path.exists("/etc/tuxbox/config/oscam.conf"):
-				if not path.exists("/etc/tuxbox/config"):
-					makedirs("/etc/tuxbox/config")
-				self.session.open(MessageBox, _("No config files found, please setup Oscam first\nin /etc/tuxbox/config."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-			elif selectedcam.lower().startswith("ncam") and path.exists("/etc/tuxbox/config/ncam.conf"):
-				self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-			elif selectedcam.lower().startswith("ncam") and not path.exists("/etc/tuxbox/config/ncam.conf"):
-				if not path.exists("/etc/tuxbox/config"):
-					makedirs("/etc/tuxbox/config")
-				self.session.open(MessageBox, _("No config files found, please setup Ncam first\nin /etc/tuxbox/config."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-			elif selectedcam.lower().startswith("mgcam") and path.exists("/var/keys/mg_cfg"):
-				self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-			elif selectedcam.lower().startswith("mgcam") and not path.exists("/var/keys/mg_cfg"):
-				if self.currentactivecam.lower().find("cccam") < 0:
-					self.session.open(MessageBox, _("No config files found, please setup MGcamd first\nin /usr/keys."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-				else:
-					self.session.open(MessageBox, _("MGcamd can't run whilst CCcam is running."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-			elif selectedcam.lower().startswith("scam"):
-				self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
-			elif not selectedcam.lower().startswith(("cccam", "oscam", "ncam", "mgcamd")):
-				self.session.open(MessageBox, _("Found non-standard softcam, trying to start, this may fail."), MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
-				self.session.openWithCallback(self.showActivecam, VIXStartCam, self.sel[0])
+			if self.isActive(selectedcam):
+				self.startCam(selectedcam, restart=True)
 
 	def showLog(self):
 		self.session.open(VIXSoftcamLog)
-
-	def myclose(self):
-		self.close()
 
 
 class VIXStartCam(Screen):
 	skin = None
 
-	def __init__(self, session, selectedcam):
+	def __init__(self, session, selectedcam, restart=False):
 		Screen.__init__(self, session)
 		Screen.setTitle(self, _("Softcam starting..."))
+		self.startDelay = 33 if restart else 0  # spinner steps of 120ms to wait for a restarted cam to exit
 		if VIXStartCam.skin is None:
 			VIXStartCam.skin = spinnerSkin("VIXStartCam")
 		self["connect"] = MultiPixmap()
 		self["lab1"] = Label(_("Please wait while starting\n") + selectedcam + "...")
-		global startselectedcam
-		startselectedcam = selectedcam
+		self.selectedcam = selectedcam
 		# print("[SoftcamManager][VIXStartCam] init selectedCam=%s" % selectedcam)
 		self.Console = Console()
 		self.activityTimer = eTimer()
@@ -384,75 +316,82 @@ class VIXStartCam(Screen):
 	def startShow(self):
 		self.count = 0
 		self["connect"].setPixmapNum(0)
-		if startselectedcam.endswith(".sh"):
-			if path.exists("/tmp/SoftcamsScriptsRunning"):
-				file = open("/tmp/SoftcamsScriptsRunning")
-				data = file.read()
-				file.close()
-				if startselectedcam in data.splitlines():
-					filewrite = open("/tmp/SoftcamsScriptsRunning.tmp", "w")
-					fileread = open("/tmp/SoftcamsScriptsRunning")
-					filewrite.writelines([cam for cam in fileread.readlines() if cam.strip() != startselectedcam])
-					fileread.close()
-					filewrite.close()
-					rename("/tmp/SoftcamsScriptsRunning.tmp", "/tmp/SoftcamsScriptsRunning")
-				elif startselectedcam not in data.splitlines():
-					fileout = open("/tmp/SoftcamsScriptsRunning", "a")
-					line = startselectedcam + "\n"
-					fileout.write(line)
-					fileout.close()
-			else:
-				fileout = open("/tmp/SoftcamsScriptsRunning", "w")
-				line = startselectedcam + "\n"
-				fileout.write(line)
-				fileout.close()
-			print("[SoftcamManager] Starting " + startselectedcam)
-			output = open("/tmp/cam.check.log", "a")
-			now = datetime.now()
-			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Starting " + startselectedcam + "\n")
-			output.close()
-			self.Console.ePopen("/usr/softcams/" + startselectedcam + " start")
+		if self.startDelay:
+			self.stopCam()
 		else:
-			if path.exists("/tmp/SoftcamsDisableCheck"):
-				file = open("/tmp/SoftcamsDisableCheck")
-				data = file.read()
-				file.close()
-				if startselectedcam in data.splitlines():
-					output = open("/tmp/cam.check.log", "a")
-					now = datetime.now()
-					output.write(now.strftime("%Y-%m-%d %H:%M") + ": Initialised timed check for " + stopselectedcam + "\n")
-					output.close()
-					fileread = open("/tmp/SoftcamsDisableCheck")
-					filewrite = open("/tmp/SoftcamsDisableCheck.tmp", "w")
-					filewrite.writelines([cam for cam in fileread.readlines() if cam.strip() != startselectedcam])
-					fileread.close()
-					filewrite.close()
-					rename("/tmp/SoftcamsDisableCheck.tmp", "/tmp/SoftcamsDisableCheck")
-			print("[SoftcamManager] Starting " + startselectedcam)
+			self.doStart()
+		self.activityTimer.start(1)
+
+	def stopCam(self):
+		print("[SoftcamManager] Stopping " + self.selectedcam)
+		with open("/tmp/cam.check.log", "a") as output:
+			output.write(datetime.now().strftime("%Y-%m-%d %H:%M") + ": Stopping: " + self.selectedcam + "\n")
+		if self.selectedcam.endswith(".sh"):
+			self.Console.ePopen("/usr/softcams/" + self.selectedcam + " stop")
+			if path.exists("/tmp/SoftcamsScriptsRunning"):  # doStart adds it again
+				with open("/tmp/SoftcamsScriptsRunning") as file:
+					running = [line for line in file.read().splitlines() if line.strip() != self.selectedcam]
+				with open("/tmp/SoftcamsScriptsRunning", "w") as file:
+					file.write("".join(line + "\n" for line in running))
+		else:
+			self.Console.ePopen("pidof " + self.selectedcam, self.killCam)
+
+	def killCam(self, result, retval, extra_args):
+		if retval == 0:
+			self.Console.ePopen("kill -9 " + result.replace("\n", " ").strip())
+
+	def doStart(self):
+		if path.exists("/tmp/SoftcamsDisableCheck"):
+			file = open("/tmp/SoftcamsDisableCheck")
+			data = file.read()
+			file.close()
+			if self.selectedcam in data.splitlines():
+				output = open("/tmp/cam.check.log", "a")
+				now = datetime.now()
+				output.write(now.strftime("%Y-%m-%d %H:%M") + ": Initialised timed check for " + self.selectedcam + "\n")
+				output.close()
+				fileread = open("/tmp/SoftcamsDisableCheck")
+				filewrite = open("/tmp/SoftcamsDisableCheck.tmp", "w")
+				filewrite.writelines([cam for cam in fileread.readlines() if cam.strip() != self.selectedcam])
+				fileread.close()
+				filewrite.close()
+				rename("/tmp/SoftcamsDisableCheck.tmp", "/tmp/SoftcamsDisableCheck")
+		if self.selectedcam.endswith(".sh"):
+			with open("/tmp/SoftcamsScriptsRunning", "a") as fileout:  # Start is only offered for a script that is not listed
+				fileout.write(self.selectedcam + "\n")
+			print("[SoftcamManager] Starting " + self.selectedcam)
 			output = open("/tmp/cam.check.log", "a")
 			now = datetime.now()
-			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Starting " + startselectedcam + "\n")
+			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Starting " + self.selectedcam + "\n")
 			output.close()
-			if startselectedcam.lower().startswith("hypercam"):
-				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + startselectedcam + " -c /etc/hypercam.cfg")
-			elif startselectedcam.lower().startswith("oscam"):
-				# print("[SoftcamManager][VIXStartCam] ePopen start command selectedCam=%s" % startselectedcam)
+			self.Console.ePopen("/usr/softcams/" + self.selectedcam + " start")
+		else:
+			print("[SoftcamManager] Starting " + self.selectedcam)
+			output = open("/tmp/cam.check.log", "a")
+			now = datetime.now()
+			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Starting " + self.selectedcam + "\n")
+			output.close()
+			if self.selectedcam.lower().startswith("hypercam"):
+				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + self.selectedcam + " -c /etc/hypercam.cfg")
+			elif self.selectedcam.lower().startswith("oscam"):
+				# print("[SoftcamManager][VIXStartCam] ePopen start command selectedCam=%s" % self.selectedcam)
 				self.Console.ePopen("rm -rf /tmp/.ncam /tmp/*.pid* /tmp/ncam.* /tmp/*.ncam /tmp/status.*")
-				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + startselectedcam + " -b")
-			elif startselectedcam.lower().startswith("ncam"):
+				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + self.selectedcam + " -b")
+			elif self.selectedcam.lower().startswith("ncam"):
 				self.Console.ePopen("rm -rf /tmp/.oscam /tmp/*.pid* /tmp/oscam.* /tmp/*.oscam /tmp/status.*")
-				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + startselectedcam + " -b")
-			elif startselectedcam.lower().startswith("gbox"):
-				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + startselectedcam)
+				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + self.selectedcam + " -b")
+			elif self.selectedcam.lower().startswith("gbox"):
+				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + self.selectedcam)
 				sleep(3)
 				self.Console.ePopen("start-stop-daemon --start --quiet --background --exec /usr/bin/gbox")
 			else:
-				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + startselectedcam)
-		self.activityTimer.start(1)
+				self.Console.ePopen("ulimit -s 1024;/usr/softcams/" + self.selectedcam)
 
 	def updatepix(self):
 		self.activityTimer.stop()
-		maxcount = 120 if startselectedcam.lower().startswith("cccam") else 25
+		if self.startDelay and self.count == self.startDelay:
+			self.doStart()
+		maxcount = self.startDelay + (120 if self.selectedcam.lower().startswith("cccam") else 25)
 		if self.count < maxcount:  # timer on screen
 			self["connect"].setPixmapNum(self.count % 24)
 			self.activityTimer.start(120)  # cycle speed
@@ -470,8 +409,7 @@ class VIXStopCam(Screen):
 
 	def __init__(self, session, selectedcam):
 		Screen.__init__(self, session)
-		global stopselectedcam
-		stopselectedcam = selectedcam
+		self.selectedcam = selectedcam
 		Screen.setTitle(self, _("Softcam stopping..."))
 		if VIXStopCam.skin is None:
 			VIXStopCam.skin = spinnerSkin("VIXStopCam")
@@ -484,36 +422,35 @@ class VIXStopCam(Screen):
 		self.onClose.append(self.delTimer)
 
 	def getStopPID(self):
-		if stopselectedcam.endswith(".sh"):
+		if self.selectedcam.endswith(".sh"):
 			self.curpix = 0
 			self.count = 0
 			self["connect"].setPixmapNum(0)
-			print("[SoftcamManager] Stopping " + stopselectedcam)
+			print("[SoftcamManager] Stopping " + self.selectedcam)
 			output = open("/tmp/cam.check.log", "a")
 			now = datetime.now()
-			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Stopping " + stopselectedcam + "\n")
+			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Stopping " + self.selectedcam + "\n")
 			output.close()
-			self.Console.ePopen("/usr/softcams/" + stopselectedcam + " stop")
-			if path.exists("/tmp/SoftcamsScriptsRunning"):
-				remove("/tmp/SoftcamsScriptsRunning")
-			if path.exists("/etc/SoftcamsAutostart"):
-				file = open("/etc/SoftcamsAutostart")
-				data = file.read()
-				file.close()
-				if data.find(stopselectedcam) >= 0:
-					print("[SoftcamManager] Temporarily disabled timed check for " + stopselectedcam)
-					output = open("/tmp/cam.check.log", "a")
-					now = datetime.now()
-					output.write(now.strftime("%Y-%m-%d %H:%M") + ": Temporarily disabled timed check for " + stopselectedcam + "\n")
-					output.close()
-					fileout = open("/tmp/SoftcamsDisableCheck", "a")
-					line = stopselectedcam + "\n"
-					fileout.write(line)
-					fileout.close()
+			self.Console.ePopen("/usr/softcams/" + self.selectedcam + " stop")
+			if path.exists("/tmp/SoftcamsScriptsRunning"):  # remove only this script, others may still be running
+				with open("/tmp/SoftcamsScriptsRunning") as file:
+					running = [line for line in file.read().splitlines() if line.strip() != self.selectedcam]
+				with open("/tmp/SoftcamsScriptsRunning", "w") as file:
+					file.write("".join(line + "\n" for line in running))
+			if "/usr/softcams/" + self.selectedcam in config.softcammanager.softcams_autostart.value:
+				print("[SoftcamManager] Temporarily disabled timed check for " + self.selectedcam)
+				output = open("/tmp/cam.check.log", "a")
+				now = datetime.now()
+				output.write(now.strftime("%Y-%m-%d %H:%M") + ": Temporarily disabled timed check for " + self.selectedcam + "\n")
+				output.close()
+				fileout = open("/tmp/SoftcamsDisableCheck", "a")
+				line = self.selectedcam + "\n"
+				fileout.write(line)
+				fileout.close()
 			self.activityTimer.start(1)
 		else:
-			# print("[SoftcamManager][VIXStopCam] ePopen start command selectedCam=%s" % stopselectedcam)
-			self.Console.ePopen("pidof " + stopselectedcam, self.startShow)
+			# print("[SoftcamManager][VIXStopCam] ePopen start command selectedCam=%s" % self.selectedcam)
+			self.Console.ePopen("pidof " + self.selectedcam, self.startShow)
 
 	def startShow(self, result, retval, extra_args):
 		if retval == 0:
@@ -521,27 +458,26 @@ class VIXStopCam(Screen):
 			self["connect"].setPixmapNum(0)
 			stopcam = result
 			print("[SoftcamManager][startShow] stopcam=%s" % stopcam)
-			if path.exists("/etc/SoftcamsAutostart"):
-				file = open("/etc/SoftcamsAutostart")
-				data = file.read()
-				file.close()
-				if data.find(stopselectedcam) >= 0:
-					print("[SoftcamManager] Temporarily disabled timed check for " + stopselectedcam)
-					output = open("/tmp/cam.check.log", "a")
-					now = datetime.now()
-					output.write(now.strftime("%Y-%m-%d %H:%M") + ": Temporarily disabled timed check for " + stopselectedcam + "\n")
-					output.close()
-					fileout = open("/tmp/SoftcamsDisableCheck", "a")
-					line = stopselectedcam + "\n"
-					fileout.write(line)
-					fileout.close()
-			print("[SoftcamManager] Stopping " + stopselectedcam + " PID " + stopcam.replace("\n", ""))
+			if "/usr/softcams/" + self.selectedcam in config.softcammanager.softcams_autostart.value:
+				print("[SoftcamManager] Temporarily disabled timed check for " + self.selectedcam)
+				output = open("/tmp/cam.check.log", "a")
+				now = datetime.now()
+				output.write(now.strftime("%Y-%m-%d %H:%M") + ": Temporarily disabled timed check for " + self.selectedcam + "\n")
+				output.close()
+				fileout = open("/tmp/SoftcamsDisableCheck", "a")
+				line = self.selectedcam + "\n"
+				fileout.write(line)
+				fileout.close()
+			print("[SoftcamManager] Stopping " + self.selectedcam + " PID " + stopcam.replace("\n", ""))
 			output = open("/tmp/cam.check.log", "a")
 			now = datetime.now()
-			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Stopping " + stopselectedcam + "\n")
+			output.write(now.strftime("%Y-%m-%d %H:%M") + ": Stopping " + self.selectedcam + "\n")
 			output.close()
 			self.Console.ePopen("kill -9 " + stopcam.replace("\n", ""))
 			self.activityTimer.start(1)
+		else:  # not running (any more), nothing to stop
+			print("[SoftcamManager] %s is not running" % self.selectedcam)
+			self.close()
 
 	def updatepix(self):
 		self.activityTimer.stop()
@@ -624,11 +560,10 @@ class SoftcamAutoPoller:
 		self.timer.stop()
 
 	def softcam_check(self):
-		now = int(time())
 		if path.exists("/tmp/SoftcamRuningCheck.tmp"):
 			remove("/tmp/SoftcamRuningCheck.tmp")
 
-		if config.softcammanager.softcams_autostart:
+		if config.softcammanager.softcams_autostart.value:
 			Components.Task.job_manager.AddJob(self.createCheckJob())
 
 		if config.softcammanager.softcamtimerenabled.value:

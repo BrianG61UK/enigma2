@@ -60,7 +60,7 @@ class RestoreWizard(WizardLanguage, Rc):
 					files = []
 				if len(files):
 					for file in files:
-						if file.endswith(".tar.gz") and "vix" in file.lower() or file.startswith("%s" % defaultprefix):
+						if file.endswith(".tar.gz") and ("vix" in file.lower() or file.startswith(defaultprefix)):
 							mtimes.append((path.join(devpath, file), stat(path.join(devpath, file)).st_mtime))  # (filname, mtime)
 		for file in [x[0] for x in sorted(mtimes, key=lambda x: x[1], reverse=True)]:  # sort by mtime
 			list.append((file, file))
@@ -171,14 +171,9 @@ class RestoreWizard(WizardLanguage, Rc):
 				self.buildListRef = self.session.openWithCallback(self.buildListfinishedCB, MessageBox, _("A background update check is in progress, please try again."), type=MessageBox.TYPE_INFO, timeout=10, wizard=True)
 				self.buildListRef.setTitle(_("Restore wizard"))
 
-	def buildListfinishedCB(self, data):
-		# self.buildListRef = None
-		if data is True:
-			self.currStep = self.getStepWithID(self.NextStep)
-			self.afterAsyncCode()
-		else:
-			self.currStep = self.getStepWithID(self.NextStep)
-			self.afterAsyncCode()
+	def buildListfinishedCB(self, data=None):
+		self.currStep = self.getStepWithID(self.NextStep)
+		self.afterAsyncCode()
 
 	def settingsRestore_Started(self, result, retval, extra_args=None):
 		print("[RestoreWizard] Stage 2: Restoring settings")
@@ -246,8 +241,6 @@ class RestoreWizard(WizardLanguage, Rc):
 		self.installPluginTimeoutTimer.start(30000, True)  # 30 secs for the process to exit
 
 	def doRestorePluginsTest(self):
-		if self.delaymess:
-			self.delaymess.close()
 		print("[RestoreWizard] Stage 4: Feeds Test")
 		self.Console.ePopen("opkg update", self.doRestorePluginsTestComplete)
 
@@ -271,12 +264,15 @@ class RestoreWizard(WizardLanguage, Rc):
 			self.buildListRef.setTitle(_("Restore wizard"))
 		elif result.find("Collected errors") != -1:
 			print("[RestoreWizard] Stage 4: Update is in progress, delaying")
-			self.delaymess = self.session.openWithCallback(self.doRestorePluginsTest, MessageBox, _("A background update check is in progress, please try again."), type=MessageBox.TYPE_INFO, timeout=10, wizard=True)
+			self.delaymess = self.session.openWithCallback(self.delayClosed, MessageBox, _("A background update check is in progress, please try again."), type=MessageBox.TYPE_INFO, timeout=10, wizard=True)
 			self.delaymess.setTitle(_("Restore wizard"))
 		else:
 			print("[RestoreWizard] Stage 4: Feeds OK")
 			self.feeds = "OK"
 			self.doListPlugins()
+
+	def delayClosed(self, *args):
+		self.doRestorePluginsTest()
 
 	def doListPlugins(self):
 		print("[RestoreWizard] Stage 4: Feeds Test")
@@ -301,7 +297,6 @@ class RestoreWizard(WizardLanguage, Rc):
 				with open("/tmp/3rdPartyPluginsLocation", "r") as fd:
 					thirdpartyPluginsLocation = fd.readline().strip()
 					# print("[RestoreWizard] Restoring Stage 3: thirdpartyPluginsLocation from file", "'%s'" % thirdpartyPluginsLocation)
-			thirdpartyPluginsLocation = thirdpartyPluginsLocation.replace(" ", "%20")  # What is this replace for?
 			with open("/tmp/3rdPartyPlugins", "r") as fd:
 				tmppluginslist2 = [package.split("_")[0] for line in fd.readlines() if (package := line.strip())]  # ".split("_")[0]" should be redundant if the input is correct
 			relative_path = len(x := thirdpartyPluginsLocation.split("/", 3)) > 3 and x[3] or None  # expects thirdpartyPluginsLocation to be in the format /media/something/myFolder
@@ -336,22 +331,13 @@ class RestoreWizard(WizardLanguage, Rc):
 				self.NextStep = "noplugins"
 			self.buildListRef.close(True)
 
-	def doRestorePluginsQuestion(self):
-		if self.pluginslist or self.pluginslist2:
-			print("[RestoreWizard] Stage 6: Plugins to restore in feeds", self.pluginslist)
-			print("[RestoreWizard] Stage 6: Plugins to restore in extra location", self.pluginslist2)
-			if self.didSettingsRestore:
-				print("[RestoreWizard] Stage 6: proceed to question")
-				self.NextStep = "pluginsquestion"
-				self.buildListRef.close(True)
-			else:
-				print("[RestoreWizard] Stage 6: proceed to restore")
-				self.NextStep = "pluginrestore"
-				self.buildListRef.close(True)
+	def doRestorePluginsQuestion(self):  # only called when there are plugins to restore
+		print("[RestoreWizard] Stage 6: Plugins to restore in feeds", self.pluginslist)
+		print("[RestoreWizard] Stage 6: Plugins to restore in extra location", self.pluginslist2)
+		if self.didSettingsRestore:
+			print("[RestoreWizard] Stage 6: proceed to question")
+			self.NextStep = "pluginsquestion"
 		else:
-			print("[RestoreWizard] Stage 6: NO Plugins to restore")
-			if self.didSettingsRestore:
-				self.NextStep = "reboot"
-			else:
-				self.NextStep = "noplugins"
+			print("[RestoreWizard] Stage 6: proceed to restore")
+			self.NextStep = "pluginrestore"
 		self.buildListRef.close(True)
