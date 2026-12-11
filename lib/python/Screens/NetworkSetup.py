@@ -39,6 +39,11 @@ if isPluginInstalled("WirelessLan"):
 	from Plugins.SystemPlugins.WirelessLan.Wlan import brcmWLConfig, iStatus, wpaSupplicant
 	from Plugins.SystemPlugins.WirelessLan.plugin import WlanScan, WlanStatus
 
+opkgConsole = Console(binary=True)  # not owned by a screen, so opkg is not killed when the screen closes
+serviceConsole = Console()  # the same for the other commands of the service screens
+serviceConsoleB = Console(binary=True)
+opkgRunning = set()  # services with an opkg install or remove still running, which can outlive their screen
+
 
 class LogBase(TextBox):
 	def __init__(self, session, filename, label="infotext"):
@@ -70,6 +75,14 @@ class LogBase(TextBox):
 
 
 class NSCommon:
+	def whileOpen(self, callback):  # a Console callback that is dropped when the screen closes before the command has finished
+		if not hasattr(self, "screenOpen"):  # NSCommon has no __init__ of its own
+			self.screenOpen = [True]  # a list, so the callbacks still see it after the closed screen has cleared its attributes
+			screenOpen = self.screenOpen
+			self.onClose.append(lambda: screenOpen.__setitem__(0, False))
+		screenOpen = self.screenOpen
+		return lambda *args: screenOpen[0] and callback(*args)
+
 	def StartStopCallback(self, result=None, retval=None, extra_args=None):
 		if not hasattr(self, "updateTimer"):  # NSCommon has no __init__ of its own
 			self.updateTimer = eTimer()
@@ -119,12 +132,27 @@ class NSCommon:
 
 	# The "Please wait" message stays until opkg has finished, unless it is closed with OK or exit. The result
 	# is only handled once the message has closed, as a screen closes later than close() is called: a screen
-	# opened or closed before that would act on the message instead.
+	# opened or closed before that would act on the message instead. If the screen is closed while opkg is
+	# still running, opkg is left to finish but the result is not handled.
 	def runOpkg(self, callback, title, command):
 		self.opkgResult = None
 		self.message = self.session.openWithCallback(self.messageClosed, MessageBox, _("Please wait..."), MessageBox.TYPE_INFO)
 		self.message.setTitle(title)
-		self.ConsoleB.ePopen(command, self.opkgFinished, callback)
+		service = self.service_name
+		opkgRunning.add(service)
+		finished = self.whileOpen(self.opkgFinished)
+
+		def opkgDone(result, retval, callback):
+			opkgRunning.discard(service)
+			finished(result, retval, callback)
+
+		opkgConsole.ePopen(command, opkgDone, callback)
+
+	def opkgInProgress(self, callback=None):  # True after telling the user, when an install or remove of this service is still running
+		if self.service_name not in opkgRunning:
+			return False
+		self.session.openWithCallback(callback, MessageBox, _("The installation or removal of %s is still running. Please try again when it has finished.") % self.getTitle(), MessageBox.TYPE_INFO, timeout=10)
+		return True
 
 	def opkgFinished(self, result, retval, callback):
 		if self.message is not None:
@@ -141,6 +169,8 @@ class NSCommon:
 			callback(result, retval)
 
 	def checkNetworkState(self, str, retval, extra_args):
+		if self.opkgInProgress(self.close):
+			return
 		if "Collected errors" in str:
 			self.session.openWithCallback(self.close, MessageBox, _("A background update check is in progress, please wait a few minutes and then try again."), type=MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
 		elif not str:
@@ -153,9 +183,11 @@ class NSCommon:
 			self.updateService()
 
 	def UninstallCheck(self):
-		self.ConsoleB.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.RemovedataAvail)
+		self.ConsoleB.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.RemovedataAvail))
 
 	def RemovedataAvail(self, result, retval, extra_args):
+		if self.opkgInProgress():
+			return
 		if result:
 			self.session.openWithCallback(self.RemovePackage, MessageBox, _("Are you ready to remove %s ?") % self.getTitle(), MessageBox.TYPE_YESNO)
 		else:
@@ -175,7 +207,7 @@ class NSCommon:
 		self.close()
 
 	def InstallCheck(self):
-		self.Console.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.checkNetworkState)
+		self.Console.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.checkNetworkState))
 
 	def createSummary(self):
 		return NetworkServicesSummary
@@ -1649,8 +1681,8 @@ class NetworkService(NSCommon, Screen):
 		self["key_green"] = Label(_("Start"))
 		self["key_yellow"] = Label(_("Autostart"))
 		self["key_blue"] = Label(_("Show Log") if logScreen else "")
-		self.Console = Console()
-		self.ConsoleB = Console(binary=True)
+		self.Console = serviceConsole
+		self.ConsoleB = serviceConsoleB
 		self.running = False
 		actions = {
 			"ok": self.close,
@@ -1679,10 +1711,10 @@ class NetworkService(NSCommon, Screen):
 	def startStop(self):
 		commands = self.stopCommands() if self.running else self.startCommands()
 		if commands:
-			self.ConsoleB.eBatch(commands, self.StartStopCallback, debug=True)
+			self.ConsoleB.eBatch(commands, self.whileOpen(self.StartStopCallback), debug=True)
 
 	def autostart(self):
-		self.ConsoleB.ePopen(setServiceAutostart(self.initScript, not serviceIsEnabled(self.initScript)), self.StartStopCallback)
+		self.ConsoleB.ePopen(setServiceAutostart(self.initScript, not serviceIsEnabled(self.initScript)), self.whileOpen(self.StartStopCallback))
 
 	def showLog(self):
 		self.session.open(self.logScreen)
@@ -1793,8 +1825,8 @@ class NetworkSetupService(NSCommon, Screen):
 			"yellow": self.autostart,
 			"blue": self.showLog
 		})
-		self.Console = Console()
-		self.ConsoleB = Console(binary=True)
+		self.Console = serviceConsole
+		self.ConsoleB = serviceConsoleB
 		self.service_name = initScript
 		self.running = False  # until updateService has read the state
 		self.onLayoutFinish.append(self.InstallCheck)
@@ -1804,10 +1836,10 @@ class NetworkSetupService(NSCommon, Screen):
 		return "/etc/init.d/%s %s" % (self.initScript, action)
 
 	def startStop(self):
-		self.ConsoleB.ePopen(self.startStopCommand("stop" if self.running else "start"), self.StartStopCallback)
+		self.ConsoleB.ePopen(self.startStopCommand("stop" if self.running else "start"), self.whileOpen(self.StartStopCallback))
 
 	def autostart(self):
-		self.ConsoleB.ePopen(setServiceAutostart(self.initScript, not serviceIsEnabled(self.initScript)), self.StartStopCallback)
+		self.ConsoleB.ePopen(setServiceAutostart(self.initScript, not serviceIsEnabled(self.initScript)), self.whileOpen(self.StartStopCallback))
 
 	def setup(self):
 		self.session.openWithCallback(self.setupClosed, self.setupScreen)
