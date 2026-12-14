@@ -42,7 +42,7 @@ if isPluginInstalled("WirelessLan"):
 opkgConsole = Console(binary=True)  # not owned by a screen, so opkg is not killed when the screen closes
 serviceConsole = Console()  # the same for the other commands of the service screens
 serviceConsoleB = Console(binary=True)
-opkgRunning = set()  # services with an opkg install or remove still running, which can outlive their screen
+opkgRunning = {}  # service name: title, for the opkg installs and removes still running, which can outlive their screen
 
 
 class LogBase(TextBox):
@@ -91,7 +91,11 @@ class NSCommon:
 		self.updateTimer.start(3000, True)  # give the service time to start or stop, without freezing the GUI
 
 	def removeComplete(self, result=None, retval=None, extra_args=None):
-		if self.reboot_at_end:
+		result = result.decode()
+		print(f"[NetworkSetup][removeComplete] retval:{retval} result;{result}")
+		if retval:  # opkg failed
+			self.session.openWithCallback(self.operationFailed, MessageBox, result, type=MessageBox.TYPE_ERROR, timeout=10, close_on_any_key=True)
+		elif self.reboot_at_end:
 			restartbox = self.session.openWithCallback(self.operationComplete, MessageBox,
 				_("Your %s %s needs to be restarted to complete the removal of %s\nDo you want to reboot now ?") % (DISPLAYBRAND, MACHINENAME, self.getTitle()), MessageBox.TYPE_YESNO)
 			restartbox.setTitle(_("Reboot required"))
@@ -102,7 +106,7 @@ class NSCommon:
 		result = result.decode()
 		print(f"[NetworkSetup][installComplete] retval:{retval} result;{result}")
 		if retval:  # opkg failed
-			self.session.openWithCallback(self.installFailed, MessageBox, result, type=MessageBox.TYPE_ERROR, timeout=10, close_on_any_key=True)
+			self.session.openWithCallback(self.operationFailed, MessageBox, result, type=MessageBox.TYPE_ERROR, timeout=10, close_on_any_key=True)
 		elif self.reboot_at_end:
 			restartbox = self.session.openWithCallback(self.operationComplete, MessageBox,
 				_("Your %s %s needs to be restarted to complete the installation of %s\nDo you want to reboot now ?") % (DISPLAYBRAND, MACHINENAME, self.getTitle()), MessageBox.TYPE_YESNO)
@@ -110,7 +114,7 @@ class NSCommon:
 		else:
 			self.close()
 
-	def installFailed(self, answer=None):
+	def operationFailed(self, answer=None):
 		self.updateService()
 
 	def setupClosed(self, *args):
@@ -139,19 +143,20 @@ class NSCommon:
 		self.message = self.session.openWithCallback(self.messageClosed, MessageBox, _("Please wait..."), MessageBox.TYPE_INFO)
 		self.message.setTitle(title)
 		service = self.service_name
-		opkgRunning.add(service)
+		opkgRunning[service] = self.getTitle()
 		finished = self.whileOpen(self.opkgFinished)
 
 		def opkgDone(result, retval, callback):
-			opkgRunning.discard(service)
+			opkgRunning.pop(service, None)
 			finished(result, retval, callback)
 
 		opkgConsole.ePopen(command, opkgDone, callback)
 
-	def opkgInProgress(self, callback=None):  # True after telling the user, when an install or remove of this service is still running
-		if self.service_name not in opkgRunning:
+	def opkgInProgress(self, callback=None, runningAtQuery=False, anyService=False):  # True after telling the user, when an install or remove of this service, or with anyService of any service, is still running
+		running = [title for name, title in opkgRunning.items() if anyService or name == self.service_name]
+		if not running and not runningAtQuery:  # if it ran when opkg was queried, the query may be out of date even when it has finished since
 			return False
-		self.session.openWithCallback(callback, MessageBox, _("The installation or removal of %s is still running. Please try again when it has finished.") % self.getTitle(), MessageBox.TYPE_INFO, timeout=10)
+		self.session.openWithCallback(callback, MessageBox, _("The installation or removal of %s is still running. Please try again when it has finished.") % (", ".join(running) or self.getTitle()), MessageBox.TYPE_INFO, timeout=10)
 		return True
 
 	def opkgFinished(self, result, retval, callback):
@@ -169,10 +174,10 @@ class NSCommon:
 			callback(result, retval)
 
 	def checkNetworkState(self, str, retval, extra_args):
-		if self.opkgInProgress(self.close):
+		if self.opkgInProgress(lambda *args: self.close(), extra_args):  # a message box returns True, which the menu takes as exit all
 			return
 		if "Collected errors" in str:
-			self.session.openWithCallback(self.close, MessageBox, _("A background update check is in progress, please wait a few minutes and then try again."), type=MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
+			self.session.openWithCallback(lambda *args: self.close(), MessageBox, _("A background update check is in progress, please wait a few minutes and then try again."), type=MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
 		elif not str:
 			if (SystemInfo["imagetype"] != "release" and feedsstatuscheck.getFeedsBool() not in ("unknown", "alien", "developer")) or (SystemInfo["imagetype"] == "release" and feedsstatuscheck.getFeedsBool() not in ("stable", "unstable", "alien", "developer")):
 				self.session.openWithCallback(self.InstallPackageFailed, MessageBox, feedsstatuscheck.getFeedsErrorMessage(), type=MessageBox.TYPE_INFO, timeout=10, close_on_any_key=True)
@@ -183,10 +188,10 @@ class NSCommon:
 			self.updateService()
 
 	def UninstallCheck(self):
-		self.ConsoleB.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.RemovedataAvail))
+		self.ConsoleB.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.RemovedataAvail), self.service_name in opkgRunning)
 
 	def RemovedataAvail(self, result, retval, extra_args):
-		if self.opkgInProgress():
+		if self.opkgInProgress(runningAtQuery=extra_args):
 			return
 		if result:
 			self.session.openWithCallback(self.RemovePackage, MessageBox, _("Are you ready to remove %s ?") % self.getTitle(), MessageBox.TYPE_YESNO)
@@ -194,20 +199,20 @@ class NSCommon:
 			self.updateService()
 
 	def RemovePackage(self, val):
-		if val:
+		if val and not self.opkgInProgress(anyService=True):  # opkg cannot run twice at once
 			self.doRemove(self.removeComplete, self.service_name)
 
 	def InstallPackage(self, val):
-		if val:
-			self.doInstall(self.installComplete, self.service_name)
-		else:
+		if not val:
 			self.close()
+		elif not self.opkgInProgress(lambda *args: self.close(), anyService=True):  # opkg cannot run twice at once
+			self.doInstall(self.installComplete, self.service_name)
 
 	def InstallPackageFailed(self, val):
 		self.close()
 
 	def InstallCheck(self):
-		self.Console.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.checkNetworkState))
+		self.Console.ePopen("/usr/bin/opkg list_installed " + self.service_name, self.whileOpen(self.checkNetworkState), self.service_name in opkgRunning)
 
 	def createSummary(self):
 		return NetworkServicesSummary
