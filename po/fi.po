@@ -4,8 +4,8 @@ msgid ""
 msgstr ""
 "Project-Id-Version: enigma2\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-13 18:10+0200\n"
-"PO-Revision-Date: 2026-12-13 20:35+0200\n"
+"POT-Creation-Date: 2026-12-16 13:56+0200\n"
+"PO-Revision-Date: 2026-12-16 18:34+0200\n"
 "Last-Translator: Orlandox\n"
 "Language-Team: timoj/Kojo/Samzam/Orlandox\n"
 "Language: fi\n"
@@ -2932,6 +2932,9 @@ msgstr "Brunei Darussalam"
 msgid "Buffering %d%%"
 msgstr "Puskuroi %d%%"
 
+msgid "Buffers the descrambled stream before the decoder starts. Fixes audio dropouts with passthrough (AC3) audio. Higher values are more stable but make channel switching slower."
+msgstr "Puskuroi puretun tietovirran ennen dekooderin käynnistymistä. Korjaa äänen pätkimisen käytettäessä läpivientiä (AC3-ääni). Suuremmat arvot lisäävät vakautta, mutta hidastavat kanavanvaihtoa."
+
 msgid "Buffers:"
 msgstr "Puskurit:"
 
@@ -3806,9 +3809,7 @@ msgid "Comparing against backup..."
 msgstr "Vertaillaan varmuuskopioon..."
 
 msgid "Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to five seconds. A fixed value delays every channel switch by that much instead. Takes effect with the next channel switch."
-msgstr ""
-"Korjaa liian myöhään saapuvien salauksen purkuavainten (CW) vaikutusta viivästämällä toistoa. ”Automaattinen” -asetus alkaa kymmenesosasta sekunnista ja pidentää viivettä, kun avain saapuu liian myöhään, enintään viiteen sekuntiin asti. Kiinteä arvo viivästää sen sijaan jokaista kanavanvaihtoa kyseisellä ajalla. Asetus astuu "
-"voimaan seuraavan kanavanvaihdon yhteydessä."
+msgstr "Korjaa liian myöhään saapuvien salauksen purkuavainten (CW) vaikutusta viivästämällä toistoa. ”Automaattinen” -asetus alkaa kymmenesosasta sekunnista ja pidentää viivettä, kun avain saapuu liian myöhään, enintään viiteen sekuntiin asti. Kiinteä arvo viivästää sen sijaan jokaista kanavanvaihtoa kyseisellä ajalla. Asetus astuu voimaan seuraavan kanavanvaihdon yhteydessä."
 
 msgid "Complete"
 msgstr "Täysi"
@@ -4848,6 +4849,9 @@ msgstr "Debug tiedostoon"
 msgid "Debug+ Logs"
 msgstr "Debug+ lokit"
 
+msgid "Decoder start delay"
+msgstr "Dekooderin käynnistysviive"
+
 msgid "Decrement end time"
 msgstr "Vähennä loppuaikaa"
 
@@ -5823,6 +5827,9 @@ msgstr "Aut.käynnistys käyttöön"
 
 msgid "Enable Bluetooth Audio"
 msgstr "Ota Bluetooth-ääni käyttöön"
+
+msgid "Enable DmxCSA"
+msgstr "Ota DmxCSA käyttöön"
 
 msgid "Enable EIT EPG"
 msgstr "Ota käyttöön EIT EPG"
@@ -9495,6 +9502,12 @@ msgstr "Multiboot"
 
 msgid "Multiboot ERROR! - no STARTUP in boot partition."
 msgstr "Multiboot-virhe! - Käynnistys-osiota ei ole olemassa."
+
+msgid "Multiboot ERROR! - unable to mount the boot partition, no USB slots have been added."
+msgstr "Multiboot-VIRHE! – käynnistysosion liittäminen epäonnistui; yhtäkään USB-paikkaa ei ole lisätty."
+
+msgid "Multiboot ERROR! - unable to mount the boot partition, the slot has not been changed."
+msgstr "Multiboot-VIRHE! – käynnistysosion liittäminen epäonnistui; paikkaa ei ole vaihdettu."
 
 msgid "Multiboot only able to restore this backup to mmc slot1"
 msgstr "Multiboot voi palauttaa tämän varmuuskopion vain mmc:lle paikkaan 1"
@@ -15364,7 +15377,7 @@ msgstr ""
 "Suomenkielinen käännös: timoj, Kojo, Samzam, Orlandox\n"
 "\n"
 "Ylläpito : Orlandox\n"
-"--- 13.12.2026 ---\n"
+"--- 16.12.2026 ---\n"
 "\n"
 "http://www.huoltovalikko.com"
 
@@ -16573,6 +16586,10 @@ msgstr "Varmuuskopiolaitteelta lukeminen epäonnistui. Tarkista, että laite on 
 msgid "Unable to read swap information"
 msgstr "Swap-tietojen lukeminen epäonnistui"
 
+#, python-format
+msgid "Unable to read the UUID of the USB device /dev/%s, no USB slots have been added."
+msgstr "USB-laitteen /dev/%s UUID:tä ei voitu lukea, USB-paikkoja ei ole lisätty."
+
 msgid "Uncover dashed flickering line for this service"
 msgstr "Näytä yläreunan pistejuova tältä kanavalta"
 
@@ -17669,6 +17686,9 @@ msgstr "Kun käytössä, tämä ohittaa ensisijainen viritin valinnan."
 
 msgid "When enabled, timeshift starts automatically in background after the specified time."
 msgstr "Kun käytössä, ajansiirto käynnistyy automaattisesti taustalle määritetyn ajan kuluttua."
+
+msgid "When enabled, turn on the software descrambling of CSA-ALT services. Takes effect with the next channel switch."
+msgstr "Kun käytössä, CSA-ALT-palveluiden ohjelmistopohjainen salauksen purku kytketään päälle. Tulee voimaan seuraavan kanavanvaihdon yhteydessä."
 
 msgid "When enabled, use DHCP for the IP configuration."
 msgstr "Kun käytössä, käytetään DHCP:tä IP-määritykseen."
