@@ -135,6 +135,11 @@ def getStreamRelayRef(sref):
 	return sref
 
 
+def getTunedServiceReference(ref):
+	# a stream relay reference has a changed namespace: the channel that is tuned is the one it was made from
+	return eServiceReference(ref.getCompareSref()) if ref and ref.getStreamRelay() else ref
+
+
 class BouquetSelector(Screen):
 	def __init__(self, session, bouquets, selectedFunc, enableWrapAround=True):
 		Screen.__init__(self, session)
@@ -937,7 +942,7 @@ class ChannelSelectionEPG(InfoBarButtonSetup, HelpableScreen):
 			elif timer.eit == eventidnext and ':'.join(timer.service_ref.ref.toString().split(':')[:11]) == refstr:
 				menu2 = _("Change next timer")
 		menu = [(menu1, 'CALLFUNC', self.ChoiceBoxCB, self.doRecordCurrentTimer), (menu2, 'CALLFUNC', self.ChoiceBoxCB, self.doRecordNextTimer)]
-		self.ChoiceBoxDialog = self.session.instantiateDialog(ChoiceBox, list=menu, keys=['red', 'green'], skin_name="RecordTimerQuestion")
+		self.ChoiceBoxDialog = self.session.instantiateDialog(ChoiceBox, title=_("Add a record timer"), list=menu, keys=['red', 'green'], skin_name="RecordTimerQuestion")
 		selx, sely = self.servicelist.getSelectionPosition()
 		self.ChoiceBoxDialog.instance.move(ePoint(selx - self.ChoiceBoxDialog.instance.size().width(), self.instance.position().y() + sely))
 		self.showChoiceBoxDialog()
@@ -2267,10 +2272,12 @@ class ChannelSelection(ChannelSelectionEdit, ChannelSelectionBase, ChannelSelect
 		self.recallBouquetMode()
 
 	def __evServiceStart(self):
+		# the tuner of the service that is playing counts as free: zapping away frees it. So this must be the channel that is
+		# tuned, not an alternatives group or a stream relay reference
 		if self.dopipzap and hasattr(self.session, 'pip'):
-			self.servicelist.setPlayableIgnoreService(self.session.pip.getCurrentService() or eServiceReference())
+			self.servicelist.setPlayableIgnoreService(getTunedServiceReference(self.session.pip.getCurrentServiceReference()) or eServiceReference())
 		else:
-			self.servicelist.setPlayableIgnoreService(self.session.nav.getCurrentServiceReferenceOriginal() or eServiceReference())
+			self.servicelist.setPlayableIgnoreService(getTunedServiceReference(self.session.nav.getCurrentlyPlayingServiceReference()) or eServiceReference())
 
 	def __evServiceEnd(self):
 		self.servicelist.setPlayableIgnoreService(eServiceReference())
