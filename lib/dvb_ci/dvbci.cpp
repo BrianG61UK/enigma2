@@ -15,6 +15,10 @@
 
 #include <lib/base/eerror.h>
 #include <lib/base/nconfig.h> // access to python config
+
+#include <lib/base/prioritise.h> // 230226 Thread priority Increaser
+#include <lib/base/esimpleconfig.h> // access config file
+
 #include <lib/dvb/db.h>
 #include <lib/dvb/pmt.h>
 #include <lib/dvb_ci/dvbci.h>
@@ -214,7 +218,7 @@ eDVBCIInterfaces *eDVBCIInterfaces::getInstance()
 void eDVBCIInterfaces::thread()
 {
 	hasStarted();
-	if (nice(4) == -1)
+	if (setThreadHighPriority())	// Changed to high priority 230226
 	{
 		eDebug("[CI] thread failed to modify scheduling priority (%m)");
 	}

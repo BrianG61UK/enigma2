@@ -20,6 +20,7 @@ base_libenigma_base_a_SOURCES = \
 	base/message.cpp \
 	base/modelinformation.cpp \
 	base/nconfig.cpp \
+	base/prioritise.cpp \
 	base/rawfile.cpp \
 	base/smartptr.cpp \
 	base/thread.cpp \
@@ -56,6 +57,7 @@ baseinclude_HEADERS = \
 	base/modelinformation.h \
 	base/nconfig.h \
 	base/object.h \
+	base/prioritise.h \
 	base/rawfile.h \
 	base/ringbuffer.h \
 	base/smartptr.h \
