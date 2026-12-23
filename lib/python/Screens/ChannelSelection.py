@@ -74,8 +74,7 @@ class InsertService(Setup):
 			choices.append(("HDMI-in", _("HDMI-IN")))
 		self.servicetype = ConfigSelection(choices=choices)
 		play_system_choices = [("1", "DVB"), ("4097", "HiSilicon" if SystemInfo.get("mediaservice") == "servicehisilicon" else "GStreamer")]
-		if isPluginInstalled("ServiceApp"):
-			play_system_choices.append(("5002", "Exteplayer3"))
+		play_system_choices.append(("5002", "Exteplayer3"))
 		self.streamtype = ConfigSelection(choices=play_system_choices)
 		self.streamurl = ConfigText("http://", fixed_size=False)
 		self.servicename = ConfigText("", fixed_size=False)
@@ -317,6 +316,7 @@ class ChannelContextMenu(Screen):
 		self.inBouquetRootList = current_root and 'FROM BOUQUET "bouquets.' in current_root.getPath()  # FIXME HACK
 		inAlternativeList = current_root and 'FROM BOUQUET "alternatives' in current_root.getPath()
 		self.inBouquet = csel.getMutableList() is not None
+		moveMode = csel.movemode and self.inBouquet  # move mode is for arranging the list, other entries are not needed
 		haveBouquets = config.usage.multibouquet.value
 		from Components.ParentalControl import parentalControl
 		self.parentalControl = parentalControl
@@ -343,38 +343,39 @@ class ChannelContextMenu(Screen):
 			if not self.inBouquetRootList:
 				isPlayable = not (current_sel_flags & (eServiceReference.isMarker | eServiceReference.isDirectory))
 				if isPlayable:
-					for p in plugins.getPlugins(PluginDescriptor.WHERE_CHANNEL_CONTEXT_MENU):
-						add(p.name, boundFunction(self.runPlugin, p))
-					if config.servicelist.startupservice.value == current.toString():
-						add(_("Stop using as startup service"), self.unsetStartupService, 0, "1")
-					else:
-						add(_("Set as startup service"), self.setStartupService, 0, "1")
-					if not (current_sel_path):
-						add(_("Play service without streamrelay") if Screens.InfoBar.InfoBar.instance.checkStreamrelay(current) else _("Play service with streamrelay"), self.toggleStreamrelay, 1, "2")
-						add(_("Uncover dashed flickering line for this service") if Screens.InfoBar.InfoBar.instance.checkHideVBI(current) else _("Cover dashed flickering line for this service"), self.toggleVBI, 1, "3")
-						db = eDVBDB.getInstance()
-						ref = eServiceReference(current.toString())
-						if db.getCachedPid(ref, 9) >> 16 not in (-1, db.getCachedPid(ref, 2)):  # Only show when a DVB subtitle is cached on this service
-							if db.getFlag(ref) & FLAG_CENTER_DVB_SUBS:
-								add(_("Do not center DVB subs on this service"), self.removeCenterDVBSubsFlag)
-							else:
-								add(_("Center DVB subs on this service"), self.addCenterDVBSubsFlag)
+					if not moveMode:
+						for p in plugins.getPlugins(PluginDescriptor.WHERE_CHANNEL_CONTEXT_MENU):
+							add(p.name, boundFunction(self.runPlugin, p))
+						if config.servicelist.startupservice.value == current.toString():
+							add(_("Stop using as startup service"), self.unsetStartupService, 0, "1")
+						else:
+							add(_("Set as startup service"), self.setStartupService, 0, "1")
+						if not (current_sel_path):
+							add(_("Play service without streamrelay") if Screens.InfoBar.InfoBar.instance.checkStreamrelay(current) else _("Play service with streamrelay"), self.toggleStreamrelay, 1, "2")
+							add(_("Uncover dashed flickering line for this service") if Screens.InfoBar.InfoBar.instance.checkHideVBI(current) else _("Cover dashed flickering line for this service"), self.toggleVBI, 1, "3")
+							db = eDVBDB.getInstance()
+							ref = eServiceReference(current.toString())
+							if db.getCachedPid(ref, 9) >> 16 not in (-1, db.getCachedPid(ref, 2)):  # Only show when a DVB subtitle is cached on this service
+								if db.getFlag(ref) & FLAG_CENTER_DVB_SUBS:
+									add(_("Do not center DVB subs on this service"), self.removeCenterDVBSubsFlag)
+								else:
+									add(_("Center DVB subs on this service"), self.addCenterDVBSubsFlag)
 
-					if haveBouquets:
-						bouquets = self.csel.getBouquetList()
-						if not self.inBouquet or (bouquets and len(bouquets) > 1):
-							addAlways(_("Add the currently selected service to a bouquet"), self.addServiceToBouquetSelected, "4")
-							self.addFunction = self.addServiceToBouquetSelected
-						if not self.inBouquet:
-							add(_("Remove entry"), self.removeEntry, 0, "7")
-							self.removeFunction = self.removeSatelliteService
-					else:
-						if not self.inBouquet:
-							add(_("Add service to favourites"), self.addServiceToBouquetSelected, 0, "4")
-							self.addFunction = self.addServiceToBouquetSelected
+						if haveBouquets:
+							bouquets = self.csel.getBouquetList()
+							if not self.inBouquet or (bouquets and len(bouquets) > 1):
+								addAlways(_("Add the currently selected service to a bouquet"), self.addServiceToBouquetSelected, "4")
+								self.addFunction = self.addServiceToBouquetSelected
+							if not self.inBouquet:
+								add(_("Remove entry"), self.removeEntry, 0, "7")
+								self.removeFunction = self.removeSatelliteService
+						else:
+							if not self.inBouquet:
+								add(_("Add service to favourites"), self.addServiceToBouquetSelected, 0, "4")
+								self.addFunction = self.addServiceToBouquetSelected
 
-					if self.parentalControlEnabled and not (self.inBouquet and current_root and not (current_root.flags & eServiceReference.isGroup)):  # in an editable bouquet these entries are added below
-						addParentalEntries()
+						if self.parentalControlEnabled and not (self.inBouquet and current_root and not (current_root.flags & eServiceReference.isGroup)):  # in an editable bouquet these entries are added below
+							addParentalEntries()
 				else:
 					if 'FROM SATELLITES' in current_root.getPath() and (info := eServiceCenter.getInstance().info(current)) and _("Services") in info.getName(current):
 						unsigned_orbpos = current.getUnsignedData(4) >> 16
@@ -395,10 +396,10 @@ class ChannelContextMenu(Screen):
 						add(_("Remove entry"), self.removeEntry, 0, "7")
 						self.removeFunction = self.removeCurrentService
 						addAlways(_("Add a service or stream to the current bouquet"), self.insertService, "8")
-				if current_root and ("flags == %d" % (FLAG_SERVICE_NEW_FOUND)) in current_root.getPath():
+				if not moveMode and current_root and ("flags == %d" % (FLAG_SERVICE_NEW_FOUND)) in current_root.getPath():
 					add(_("Remove new found flag"), self.removeNewFoundFlag)
 			else:
-				if self.parentalControlEnabled:
+				if self.parentalControlEnabled and not moveMode:
 					addParentalEntries(bouquet=True)
 				addAlways(_("Add bouquet"), self.showBouquetInputBox, "5")
 				add(_("Rename entry"), self.renameEntry, 0, "6")
@@ -421,18 +422,18 @@ class ChannelContextMenu(Screen):
 							add(_("Enable bouquet edit"), self.bouquetMarkStart, 0, "yellow")
 						else:
 							add(_("Enable favourite edit"), self.bouquetMarkStart, 0, "yellow")
-					if SystemInfo["PIPAvailable"]:
-						if not self.parentalControlEnabled or self.parentalControl.getProtectionLevel(current.toCompareString()) == -1:
-							add(_("Play as picture in picture"), self.showServiceInPiP, 0, "blue")
+						if SystemInfo["PIPAvailable"]:
+							if not self.parentalControlEnabled or self.parentalControl.getProtectionLevel(current.toCompareString()) == -1:
+								add(_("Play as picture in picture"), self.showServiceInPiP, 0, "blue")
 
-					if self.parentalControlEnabled:
-						addParentalEntries()
-					if current_sel_flags & eServiceReference.isGroup:
-						add(_("Edit alternatives"), self.editAlternativeServices, 2)
-						add(_("Show alternatives"), self.showAlternativeServices, 2)
-						add(_("Remove all alternatives"), self.removeAlternativeServices, 2)
-					elif not current_sel_flags & eServiceReference.isMarker:
-						add(_("Add alternatives"), self.addAlternativeServices, 2)
+						if self.parentalControlEnabled:
+							addParentalEntries()
+						if current_sel_flags & eServiceReference.isGroup:
+							add(_("Edit alternatives"), self.editAlternativeServices, 2)
+							add(_("Show alternatives"), self.showAlternativeServices, 2)
+							add(_("Remove all alternatives"), self.removeAlternativeServices, 2)
+						elif not current_sel_flags & eServiceReference.isMarker:
+							add(_("Add alternatives"), self.addAlternativeServices, 2)
 			else:
 				if csel.bouquet_mark_edit == EDIT_BOUQUET:
 					if haveBouquets:
@@ -733,13 +734,6 @@ class ChannelContextMenu(Screen):
 	def toggleMoveMode(self):
 		if self.inBouquet and self.csel.servicelist.getCurrent() and self.csel.servicelist.getCurrent().valid():
 			self.csel.toggleMoveMode()
-			self.close()
-		else:
-			return 0
-
-	def toggleMoveModeSelect(self):
-		if self.inBouquet and self.csel.servicelist.getCurrent() and self.csel.servicelist.getCurrent().valid():
-			self.csel.toggleMoveMode(True)
 			self.close()
 		else:
 			return 0

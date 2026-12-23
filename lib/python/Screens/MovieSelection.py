@@ -480,6 +480,7 @@ class MovieContextMenu(Screen, ProtectedScreen):
 					append_to_menu(menu, (_("Unhide parental control services"), csel.unhideParentalServices), key="9")
 			# Plugins expect a valid selection, so only include them if we selected a non-dir
 			if not (service.flags & eServiceReference.mustDescent):
+				append_to_menu(menu, (_("Play with ffmpeg (5002)"), csel.playWithFfmpeg), key="bullet")
 				for p in plugins.getPlugins(PluginDescriptor.WHERE_MOVIELIST):
 					append_to_menu(menu, (p.description, boundFunction(p, session, service)), key="bullet")
 
@@ -1174,6 +1175,20 @@ class MovieSelection(Screen, HelpableScreen, SelectionEventInfo, InfoBarBase, Pr
 		except Exception as e:
 			print("[MovieSelection] DVD Player not installed:", e)
 
+	def playWithFfmpeg(self):
+		# plays the selected file with the built in 5002 (ffmpeg) player instead of the default one
+		current = self.getCurrent()
+		if current is not None and not (current.flags & eServiceReference.mustDescent):
+			Screens.InfoBar.InfoBar.instance.checkTimeshiftRunning(boundFunction(self.playWithFfmpegCallback, current))
+
+	def playWithFfmpegCallback(self, current, answer):
+		if answer:
+			ref = eServiceReference(5002, 0, current.getPath())
+			ref.setName(current.getName())
+			self.saveconfig()
+			self.closeMoviePlayerOnExit = False
+			self.close(ref)
+
 	def playSuburi(self, path):
 		suburi = ospath.splitext(path)[0][:-7]
 		for ext in AUDIO_EXTENSIONS:
@@ -1706,7 +1721,7 @@ class MovieSelection(Screen, HelpableScreen, SelectionEventInfo, InfoBarBase, Pr
 	def setCurrentRef(self, path):
 		self.current_ref = eServiceReference.fromDirectory(path)
 		# Magic: this sets extra things to show
-		self.current_ref.setName('16384:jpg 16384:jpeg 16384:png 16384:gif 16384:bmp 16384:svg')
+		self.current_ref.setName('16384:jpg 16384:jpeg 16384:png 16384:gif 16384:bmp 16384:svg 16384:webp')
 
 	def reloadList(self, sel=None, home=False):
 		self.reload_sel = sel

@@ -1,4 +1,4 @@
-from enigma import loadPNG, loadJPG, loadSVG, RT_HALIGN_CENTER
+from enigma import loadPNG, loadJPG, loadSVG, loadWEBP, RT_HALIGN_CENTER
 
 # cached is completely ignored and we do not cache anything #Brian was here
 # Split alpha channel JPGs are never cached as the C++ layer's caching is based on
@@ -21,7 +21,7 @@ def LoadPixmap(path, desktop=None, cached=None, width=0, height=0, scaletoFit=0,
 		alpha = loadPNG(path + "a.png", 0, 0)
 		ptr = loadJPG(path + "rgb.jpg", alpha, 0)
 	else:
-		raise Exception("Neither .png nor .jpg nor .svg, please fix file extension")
+		raise Exception("Neither .png nor .jpg nor .svg nor .webp, please fix file extension")
 	if ptr and desktop:
 		desktop.makeCompatiblePixmap(ptr)
 	return ptr
