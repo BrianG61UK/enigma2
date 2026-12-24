@@ -33,12 +33,23 @@
 
 extern char **environ;
 
-#define EXT3_TAG "[eServiceExt3] "
+#define EXT3_TAG "[FFPlayer] "
 
 DEFINE_REF(eStaticServiceExt3Info)
 DEFINE_REF(eServiceFactoryExt3)
 DEFINE_REF(eServiceExt3)
 DEFINE_REF(eServiceExt3Record)
+
+/* a number tag (gain, peak, beats per minute) for getInfoObject, as the container of servicemp3 */
+class eExt3InfoContainer: public iServiceInfoContainer
+{
+	DECLARE_REF(eExt3InfoContainer);
+	double m_value;
+public:
+	eExt3InfoContainer(double value = 0): m_value(value) {}
+	double getDouble(unsigned int) const { return m_value; }
+};
+DEFINE_REF(eExt3InfoContainer)
 
 namespace {
 
@@ -212,7 +223,48 @@ std::string fileDirName(const std::string &p) { size_t s = p.rfind('/'); return 
 std::string fileBaseName(const std::string &p) { size_t s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
 
 /* path of a 5002 reference: the url, an optional "#User-Agent=..&Name=Value" of request headers, "&suburi=" */
-void parsePath(const std::string &path, std::string &url, std::string &useragent, std::string &headers)
+/* a parameter that is for the player and not for the server (as serviceapp takes them): the decryption keys of DASH and
+ * the representations to start with. Returns the option of the player for it, or NULL if it is no such parameter. */
+const char *playerOptionFor(const std::string &name)
+{
+	if (name == "cenc_decryption_key") return "-5";
+	if (name == "cenc_decryption_video_key") return "-6";
+	if (name == "cenc_decryption_audio_key") return "-7";
+	if (name == "sapp_dash_video_id") return "-0";
+	if (name == "sapp_dash_audio_id") return "-1";
+	return NULL;
+}
+
+/* takes the player parameters out of the url itself ("...mpd&cenc_decryption_key=..." or "?name=value&...") */
+void extractUrlPlayerOptions(std::string &url, std::vector<std::string> &extra)
+{
+	static const char *names[] = {"cenc_decryption_key", "cenc_decryption_video_key", "cenc_decryption_audio_key",
+		"sapp_dash_video_id", "sapp_dash_audio_id"};
+	for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n)
+	{
+		for (int sep = 0; sep < 2; ++sep)
+		{
+			std::string key = std::string(sep ? "?" : "&") + names[n] + "=";
+			size_t pos = url.find(key);
+			if (pos == std::string::npos)
+				continue;
+			size_t vstart = pos + key.size();
+			size_t vend = url.find('&', vstart);
+			std::string value = url.substr(vstart, vend == std::string::npos ? std::string::npos : vend - vstart);
+			extra.push_back(playerOptionFor(names[n]));
+			extra.push_back(value);
+			if (vend == std::string::npos)
+				url.erase(pos);
+			else if (sep) /* the next parameter takes the place of the first one */
+				url.replace(pos, vend - pos + 1, "?");
+			else
+				url.erase(pos, vend - pos);
+			break;
+		}
+	}
+}
+
+void parsePath(const std::string &path, std::string &url, std::string &useragent, std::string &headers, std::vector<std::string> *playerArgs = NULL)
 {
 	useragent = "Enigma2 Mediaplayer";
 	if (eConfigManager::getConfigBoolValue("config.mediaplayer.useAlternateUserAgent"))
@@ -224,9 +276,13 @@ void parsePath(const std::string &path, std::string &url, std::string &useragent
 	if (pos == std::string::npos || !isHttp(p))
 	{
 		url = p;
+		if (playerArgs && isHttp(url))
+			extractUrlPlayerOptions(url, *playerArgs);
 		return;
 	}
 	url = p.substr(0, pos);
+	if (playerArgs)
+		extractUrlPlayerOptions(url, *playerArgs);
 	std::string extra = p.substr(pos + 1);
 	size_t i = 0;
 	while (i < extra.size())
@@ -240,6 +296,14 @@ void parsePath(const std::string &path, std::string &url, std::string &useragent
 		std::string name = item.substr(0, eq), value = item.substr(eq + 1);
 		if (name == "User-Agent")
 			useragent = value;
+		else if (const char *opt = playerOptionFor(name))
+		{
+			if (playerArgs)
+			{
+				playerArgs->push_back(opt);
+				playerArgs->push_back(value);
+			}
+		}
 		else
 			headers += name + ": " + value + "\r\n"; /* the form ffmpeg and exteplayer3 take */
 	}
@@ -328,7 +392,13 @@ bool shareable(const std::string &path)
 {
 	if (!recordable(path) || !eConfigManager::getConfigBoolValue("config.recording.iptv_single_connection", false))
 		return false;
-	std::string ext = extensionOf(path.substr(0, path.find('#')));
+	/* the url itself: its player parameters (DASH keys "...mpd&cenc_decryption_key=...") hide the extension */
+	std::string url, ua, headers;
+	std::vector<std::string> playerArgs;
+	parsePath(path, url, ua, headers, &playerArgs);
+	if (!playerArgs.empty())
+		return false; /* keys and representations are DASH */
+	std::string ext = extensionOf(url);
 	return ext != "m3u8" && ext != "m3u" && ext != "mpd";
 }
 
@@ -442,7 +512,7 @@ void dumpProcess(pid_t pid)
 	DIR *d = opendir(path);
 	if (!d)
 	{
-		eDebug(EXT3_TAG "process %d: no /proc entry", (int)pid);
+		eTrace(EXT3_TAG "process %d: no /proc entry", (int)pid);
 		return;
 	}
 	struct dirent *e;
@@ -457,7 +527,7 @@ void dumpProcess(pid_t pid)
 		size_t p = stat.rfind(')');
 		std::string state = p != std::string::npos && p + 2 < stat.size() ? stat.substr(p + 2, 1) : "?";
 		std::ifstream(base + "/wchan") >> wchan;
-		eDebug(EXT3_TAG "process %d thread %s %s state %s waiting in %s", (int)pid, e->d_name, comm.c_str(), state.c_str(), wchan.c_str());
+		eTrace(EXT3_TAG "process %d thread %s %s state %s waiting in %s", (int)pid, e->d_name, comm.c_str(), state.c_str(), wchan.c_str());
 	}
 	closedir(d);
 }
@@ -509,7 +579,7 @@ gpointer teardownThread(gpointer data)
 	g_thread_join(j->thread);
 	if (!j->player)
 		usleep(20000); /* the last of the threads of the module itself */
-	eDebug(EXT3_TAG "%s ended %d ms after it was told to stop", j->player ? "playback" : "recording", (int)((ended - start) / 1000));
+	eTrace(EXT3_TAG "%s ended %d ms after it was told to stop", j->player ? "playback" : "recording", (int)((ended - start) / 1000));
 	delete j->link;
 	j->stream.reset();
 	j->module.reset(); /* unloads it (recordings) */
@@ -529,28 +599,62 @@ void eExt3Teardown(GThread *thread, std::shared_ptr<eExt3ThreadState> state, std
 	j->link = link;
 	j->stream = stream;
 	j->player = player;
-	GThread *t = g_thread_new("ext3teardown", teardownThread, j);
+	GThread *t = g_thread_new("ffplayer-teardown", teardownThread, j);
 	g_thread_unref(t);
 }
 
 /* ------------------------------------------------------------------ factory */
 
 /* for Python (SystemInfo["Ext3Service"]): the 5002 service can play, its player process and module are installed */
+/* the ServiceApp plugin brings its own 5001/5002 services: when it is installed this built in one stays out of its way */
+static bool serviceAppInstalled() 
+{
+	static const char *files[] = {"plugin.pyc", "plugin.py", "plugin.pyo"};
+	for (const char *f : files)
+	{
+		std::string p = eEnv::resolve("${libdir}/enigma2/python/Plugins/SystemPlugins/ServiceApp/") + f;
+		if (access(p.c_str(), R_OK) == 0)
+			return true;
+	}
+	return false;
+}
+
 bool ext3ServiceAvailable()
 {
+	if (serviceAppInstalled())
+		return false;
 	return access(eEnv::resolve("${bindir}/enigma2_ext3host").c_str(), X_OK) == 0 &&
 		access(eEnv::resolve("${libdir}/enigma2/libenigma2_ext3player.so").c_str(), R_OK) == 0;
+}
+
+/* Plugins start /usr/bin/exteplayer3 themselves (E2iPlayer and others). Without that binary the script that runs the
+ * player of enigma2 in its place (enigma2_exteplayer3) is linked there. A binary or a link that is already there is left
+ * alone, so an installed exteplayer3 is always the one that is used. */
+static void provideExteplayer3()
+{
+	static const char *const path = "/usr/bin/exteplayer3";
+	struct stat st;
+	if (lstat(path, &st) == 0)
+		return;
+	const std::string script = eEnv::resolve("${bindir}/enigma2_exteplayer3");
+	if (access(script.c_str(), X_OK) != 0 || !ext3ServiceAvailable())
+		return;
+	if (symlink(script.c_str(), path) == 0)
+		eDebug(EXT3_TAG "exteplayer3 for plugins: %s -> %s", path, script.c_str());
+	else
+		eDebug(EXT3_TAG "cannot link %s: %m", path);
 }
 
 eServiceFactoryExt3::eServiceFactoryExt3()
 {
 	ePtr<eServiceCenter> sc;
 	eServiceCenter::getPrivInstance(sc);
-	if (sc)
+	if (sc && !serviceAppInstalled())
 	{
 		std::list<std::string> extensions; /* 5002 is only ever used by reference type */
 		sc->addServiceFactory(eServiceFactoryExt3::id, this, extensions);
 	}
+	provideExteplayer3();
 	m_service_info = new eStaticServiceExt3Info();
 }
 
@@ -558,7 +662,7 @@ eServiceFactoryExt3::~eServiceFactoryExt3()
 {
 	ePtr<eServiceCenter> sc;
 	eServiceCenter::getPrivInstance(sc);
-	if (sc)
+	if (sc && !serviceAppInstalled())
 		sc->removeServiceFactory(eServiceFactoryExt3::id);
 }
 
@@ -632,15 +736,15 @@ struct PlayerThreadArgs
 }
 
 eServiceExt3::eServiceExt3(const eServiceReference &ref)
-	: m_ref(ref), m_pump(eApp, 1, "ext3player"), m_link(NULL), m_thread(NULL), m_state(new eExt3ThreadState()),
+	: m_ref(ref), m_pump(eApp, 1, "ffplayer"), m_link(NULL), m_thread(NULL), m_state(new eExt3ThreadState()),
 	  m_started(false), m_playing(false), m_paused(false), m_stopped(false), m_eof_sent(false),
-	  m_width(-1), m_height(-1), m_framerate(-1), m_progressive(-1), m_gamma(-1), m_osd_gamma_set(false), m_length_ms(0), m_pos_ms(0), m_pos_stamp_us(0), m_pos_valid(false), m_tick(0),
+	  m_width(-1), m_height(-1), m_framerate(-1), m_progressive(-1), m_gamma(-1), m_osd_gamma_set(false), m_pip_decoder(-1), m_length_ms(0), m_pos_ms(0), m_pos_stamp_us(0), m_pos_valid(false), m_tick(0),
 	  m_audio_current_id(-1), m_audio_pending_id(-1), m_audio_pending_until_us(0), m_br_v_prev(-1), m_br_a_prev(-1), m_br_prev_us(0), m_br_video_kbps(-1), m_br_audio_kbps(-1), m_stored_audio(-1), m_audio_restored(false), m_subs_ready(false), m_sub_current(-1), m_sub_cached(-1), m_subtitle_widget(NULL), m_text_shown_start(-1)
 {
 	size_t pos = ref.path.find("&suburi=");
 	if (pos != std::string::npos)
 		m_suburi = ref.path.substr(pos + 8);
-	parsePath(ref.path, m_url, m_useragent, m_headers);
+	parsePath(ref.path, m_url, m_useragent, m_headers, &m_player_args);
 
 	/* the tracks chosen for this stream the last time, kept with the other iptv services (as eServiceMP3 does) */
 	{
@@ -651,7 +755,7 @@ eServiceExt3::eServiceExt3(const eServiceReference &ref)
 			{
 				m_stored_audio = it->ampeg_pid;
 				m_sub_cached = it->subtitle_pid;
-				eDebug(EXT3_TAG "remembered tracks of this service: audio %d, subtitle %d", m_stored_audio, m_sub_cached);
+				eTrace(EXT3_TAG "remembered tracks of this service: audio %d, subtitle %d", m_stored_audio, m_sub_cached);
 				break;
 			}
 	}
@@ -708,6 +812,28 @@ void eServiceExt3::emit(int event)
 	m_event((iPlayableService*)this, event);
 }
 
+/* PiP: PictureInPicture calls setTarget(1, true) before start(). The player then runs video only on /dev/dvb/adapter0/videoN
+ * and leaves the audio device, the HDR state of the OSD and the proc nodes of the main picture alone. */
+RESULT eServiceExt3::setTarget(int target, bool noaudio)
+{
+	if (m_started || m_stopped)
+		return -1;
+	if (target == 0)
+	{
+		m_pip_decoder = -1;
+		return 0;
+	}
+	char dev[40];
+	snprintf(dev, sizeof(dev), "/dev/dvb/adapter0/video%d", target);
+	if (target < 1 || target > 9 || access(dev, F_OK))
+	{
+		eDebug(EXT3_TAG "setTarget: %s does not exist, PiP unsupported", dev);
+		return -1;
+	}
+	m_pip_decoder = target;
+	return 0;
+}
+
 RESULT eServiceExt3::start()
 {
 	if (m_started || m_stopped)
@@ -736,7 +862,7 @@ void eServiceExt3::launch()
 		{
 			url = s;
 			shared = true;
-			eDebug(EXT3_TAG "%s is being recorded, playing through its connection", m_ref.path.c_str());
+			eTrace(EXT3_TAG "%s is being recorded, playing through its connection", m_ref.path.c_str());
 		}
 	}
 
@@ -753,11 +879,22 @@ void eServiceExt3::launch()
 			args.push_back(m_headers);
 		}
 	}
+	/* DASH keys and representations given in the url, not to be sent to the server */
+	for (size_t i = 0; i < m_player_args.size(); ++i)
+		args.push_back(m_player_args[i]);
 	if (!m_suburi.empty() && extensionOf(m_suburi) != "srt")
 	{
 		args.push_back("-x");
 		args.push_back(m_suburi);
 	}
+	if (m_pip_decoder >= 0)
+	{
+		/* video only: no subtitles, no audio options (the player drops the audio streams) */
+		args.push_back("--pip");
+		args.push_back(std::to_string(m_pip_decoder));
+	}
+	else
+	{
 	/* bitmap subtitles (DVB, PGS) are decoded by the player and come back as bitmaps, the directory only turns them on */
 	args.push_back("-G");
 	args.push_back("/tmp");
@@ -765,6 +902,7 @@ void eServiceExt3::launch()
 	args.push_back("1920");
 	args.push_back("-H");
 	args.push_back("1080");
+	}
 	static const struct { const char *key; const char *flag; bool integer; } options[] = {
 		{ "config.misc.ext3_aac_swdec", "-a", true },
 		{ "config.misc.ext3_ac3_swdec", "-3", false },
@@ -796,22 +934,49 @@ void eServiceExt3::launch()
 		else if (eConfigManager::getConfigBoolValue(options[i].key, false))
 			args.push_back(options[i].flag);
 	}
+	/* the DTS / DTS-HD and TrueHD transcoding of the audio menu (config.av.*_playback, as servicemp3 follows it): "ac3"
+	 * to Dolby Digital, "eac3" to Dolby Digital + (the player falls back to Dolby Digital when FFmpeg has no E-AC-3
+	 * encoder), unless the own options of the player are on for the same codec */
+	{
+		struct { const char *key, *flag, *flagE, *own, *ownE; } hd[] = {
+			{ "config.av.dts_playback", "--dts-ac3", "--dts-eac3", "config.misc.ext3_dts_ac3", "config.misc.ext3_dts_eac3" },
+			{ "config.av.truehd_playback", "--truehd-ac3", "--truehd-eac3", "config.misc.ext3_truehd_ac3", "config.misc.ext3_truehd_eac3" },
+		};
+		for (size_t i = 0; i < sizeof(hd) / sizeof(hd[0]); ++i)
+		{
+			if (eConfigManager::getConfigBoolValue(hd[i].own, false) || eConfigManager::getConfigBoolValue(hd[i].ownE, false))
+				continue;
+			const std::string mode = eConfigManager::getConfigValue(hd[i].key);
+			if (mode == "ac3")
+				args.push_back(hd[i].flag);
+			else if (mode == "eac3")
+				args.push_back(hd[i].flagE);
+		}
+	}
 
 	/* the timeline of the player (open, first packets, decoder start) in a file: config.misc.ext3_debug */
-	if (eConfigManager::getConfigBoolValue("config.misc.ext3_debug", false) || access("/tmp/ext3_debug", F_OK) == 0)
+	/* the lines of the player on the console only at the trace level of enigma2 (ENIGMA_DEBUG_LVL=5) */
+	if (debugLvl >= lvlTrace)
+	{
+		args.push_back("-L");
+		args.push_back("EXT3_VERBOSE:1");
+	}
+	if (eConfigManager::getConfigBoolValue("config.misc.ext3_debug", false) || access("/tmp/ffplayer_debug", F_OK) == 0)
 	{
 		static const char *debug[] = {
-			"--log", "/tmp/ext3player.log", "-L", "LOG_TIME:1", "-L", "LINUXDVB_DEBUG_LEVEL:10", "-L", "PLAYBACK_DEBUG_LEVEL:10",
+			"--log", "/tmp/ffplayer.log", "-L", "LOG_TIME:1", "-L", "LINUXDVB_DEBUG_LEVEL:10", "-L", "PLAYBACK_DEBUG_LEVEL:10",
 			"-L", "OUTPUT_DEBUG_LEVEL:10", "-L", "VIDEO_MGR_DEBUG_LEVEL:10", "-L", "FFMPEG_DEBUG_LEVEL:10", "-L", "CONTAINER_DEBUG_LEVEL:10",
 		};
-		for (size_t i = 0; i < sizeof(debug) / sizeof(debug[0]); ++i)
+		/* --log and its time stamps always, the levels (they print to the console too) at the trace level only */
+		const size_t n = debugLvl >= lvlTrace ? sizeof(debug) / sizeof(debug[0]) : 4;
+		for (size_t i = 0; i < n; ++i)
 			args.push_back(debug[i]);
 	}
 
 	std::string cmdline;
 	for (size_t i = 0; i < args.size(); ++i)
 		cmdline += (i ? " \"" : "\"") + args[i] + "\"";
-	eDebug(EXT3_TAG "starting %s", cmdline.c_str());
+	eTrace(EXT3_TAG "starting %s", cmdline.c_str());
 
 	m_link = new eExt3Link(&m_pump);
 
@@ -819,7 +984,7 @@ void eServiceExt3::launch()
 	ta->args = args;
 	ta->link = m_link;
 	ta->state = m_state;
-	m_thread = g_thread_new("ext3player", playerThread, ta);
+	m_thread = g_thread_new("ffplayer", playerThread, ta);
 	m_poll_timer->start(200, false);
 }
 
@@ -958,7 +1123,7 @@ gpointer eServiceExt3::playerThread(gpointer data)
 		return NULL;
 	}
 	fcntl(cmd[1], F_SETFL, O_NONBLOCK);
-	eDebug(EXT3_TAG "player process %d started", (int)pid);
+	eTrace(EXT3_TAG "player process %d started", (int)pid);
 	state->setProcess(pid, cmd[1]);
 	if (g_atomic_int_get(&state->stop)) /* stopped while it was being started */
 		state->command("q\n");
@@ -1009,7 +1174,7 @@ gpointer eServiceExt3::playerThread(gpointer data)
 		;
 	state->clearProcess();
 	end.ret = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-	eDebug(EXT3_TAG "player process %d ended: %s %d", (int)pid, WIFEXITED(status) ? "exit code" : "killed by signal", WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+	eTrace(EXT3_TAG "player process %d ended: %s %d", (int)pid, WIFEXITED(status) ? "exit code" : "killed by signal", WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
 	return NULL;
 }
 
@@ -1111,7 +1276,7 @@ void eServiceExt3::gotMessage(const eExt3Msg &m)
 		break;
 	}
 	case eExt3Msg::msgEnded:
-		eDebug(EXT3_TAG "the player ended (%d)", m.value);
+		eTrace(EXT3_TAG "the player ended (%d)", m.value);
 		m_playing = false;
 		m_poll_timer->stop();
 		if (!m_eof_sent)
@@ -1182,7 +1347,7 @@ void eServiceExt3::updateLiveAudio(const AudioStream &live)
 		m_audio[i].bitrate = live.bitrate;
 		if (changed)
 		{
-			eDebug(EXT3_TAG "audio track %d is now %s, %d channels", live.id, audioDescription(m_audio[i]).c_str(), m_audio[i].channels);
+			eTrace(EXT3_TAG "audio track %d is now %s, %d channels", live.id, audioDescription(m_audio[i]).c_str(), m_audio[i].channels);
 			emit(evUpdatedInfo);
 		}
 		return;
@@ -1197,7 +1362,7 @@ void eServiceExt3::passthroughFix()
 	std::string btaudio = CFile::read("/proc/stb/audio/btaudio");
 	if (!btaudio.empty() && btaudio.find("off") != std::string::npos)
 	{
-		eDebug(EXT3_TAG "passthrough fix: toggling btaudio on and back off");
+		eTrace(EXT3_TAG "passthrough fix: toggling btaudio on and back off");
 		CFile::writeStr("/proc/stb/audio/btaudio", "on");
 		CFile::writeStr("/proc/stb/audio/btaudio", "off");
 	}
@@ -1205,7 +1370,7 @@ void eServiceExt3::passthroughFix()
 
 void eServiceExt3::schedulePassthroughFix()
 {
-	if (!eConfigManager::getConfigBoolValue("config.misc.ext3_passthrough_fix", false))
+	if (m_pip_decoder >= 0 || !eConfigManager::getConfigBoolValue("config.misc.ext3_passthrough_fix", false))
 		return;
 	std::string pass = CFile::read("/proc/stb/audio/ac3");
 	if (replace_all(replace_all(pass, "\r", ""), "\n", "") != "passthrough")
@@ -1218,6 +1383,8 @@ void eServiceExt3::schedulePassthroughFix()
 /* decoder gamma (as iServiceInformation::sGamma): 0 SDR, 1 HDR, 2 HDR10, 3 HLG; the EGL OSD tone maps while it is HDR10 */
 void eServiceExt3::setGamma(int gamma)
 {
+	if (m_pip_decoder >= 0) /* the OSD follows the main picture */
+		return;
 #ifdef HAVE_EGL
 	gEGLDC::setVideoGamma(gamma > 0 ? gamma : 0);
 #endif
@@ -1234,7 +1401,7 @@ void eServiceExt3::handleLine(const std::string &line)
 	Json root = jp.parseValue();
 	if (!jp.ok || root.type != Json::tObj || root.obj.empty())
 	{
-		eDebug(EXT3_TAG "unparsable output: %s", text.c_str());
+		eTrace(EXT3_TAG "unparsable output: %s", text.c_str());
 		return;
 	}
 	const std::string &key = root.obj[0].first;
@@ -1242,7 +1409,7 @@ void eServiceExt3::handleLine(const std::string &line)
 
 	/* what the player says about the codecs and the picture: the first thing to look at when a name or the HDR type is wrong */
 	if (key == "a_l" || key == "hdr_sei")
-		eDebug(EXT3_TAG "%s", text.c_str());
+		eTrace(EXT3_TAG "%s", text.c_str());
 	else if (key == "a_c" || key == "v_c")
 	{
 		/* asked for every 2 s: only when the answer differs (the bit rate moves with every packet) */
@@ -1252,7 +1419,7 @@ void eServiceExt3::handleLine(const std::string &line)
 		if (head != last)
 		{
 			last = head;
-			eDebug(EXT3_TAG "%s", text.c_str());
+			eTrace(EXT3_TAG "%s", text.c_str());
 		}
 	}
 
@@ -1330,7 +1497,7 @@ void eServiceExt3::handleLine(const std::string &line)
 		{
 			info_changed = true;
 			m_gamma = gamma;
-			eDebug(EXT3_TAG "video gamma %d (hdr %d, dv %d, %s)", m_gamma, hdr, m_video.dolby_vision, v.getStr("tc").c_str());
+			eTrace(EXT3_TAG "video gamma %d (hdr %d, dv %d, %s)", m_gamma, hdr, m_video.dolby_vision, v.getStr("tc").c_str());
 			setGamma(m_gamma);
 			emit(evVideoGammaChanged);
 		}
@@ -1344,7 +1511,7 @@ void eServiceExt3::handleLine(const std::string &line)
 		if (m_progressive >= 0)
 			emit(evVideoProgressiveChanged);
 		if (size_changed || rate_changed || prog_changed)
-			eDebug(EXT3_TAG "video %dx%d rate %d progressive %d reported", m_width, m_height, m_framerate, m_progressive);
+			eTrace(EXT3_TAG "video %dx%d rate %d progressive %d reported", m_width, m_height, m_framerate, m_progressive);
 		if (info_changed)
 			emit(evUpdatedInfo);
 	}
@@ -1381,7 +1548,7 @@ void eServiceExt3::handleLine(const std::string &line)
 			{
 				m_audio_current_id = m_audio[m_stored_audio].id;
 				send("a" + std::to_string(m_audio_current_id) + "\n");
-				eDebug(EXT3_TAG "audio track %d remembered for this service", m_stored_audio);
+				eTrace(EXT3_TAG "audio track %d remembered for this service", m_stored_audio);
 				list_changed = true;
 			}
 		}
@@ -1501,6 +1668,33 @@ void eServiceExt3::handleLine(const std::string &line)
 		m_pos_stamp_us = g_get_monotonic_time();
 		m_pos_valid = true;
 	}
+	else if (key == "m_t")
+	{
+		/* radio text / ICY title of the stream: rt, t (title), a (artist) */
+		std::string rt = v.getStr("rt"), t = v.getStr("t"), a = v.getStr("a");
+		if (t != m_tag_title || a != m_tag_artist || rt != m_tag_comment)
+		{
+			m_tag_title = t;
+			m_tag_artist = a;
+			m_tag_comment = rt;
+			emit(evUpdatedInfo);
+		}
+	}
+	else if (key == "tags")
+	{
+		for (size_t i = 0; i < v.obj.size(); ++i)
+			if (v.obj[i].second.type == Json::tStr)
+				m_file_tags[v.obj[i].first] = v.obj[i].second.str;
+		emit(evUpdatedInfo);
+	}
+	else if (key == "log")
+	{
+		/* "ffmpeg: HTTP error 404 Not Found (last opened: ...)": the last one is the error message of the service */
+		std::string t = v.type == Json::tStr ? v.str : std::string();
+		if (t.compare(0, 8, "ffmpeg: ") == 0)
+			m_error_message = t.substr(8);
+		eTrace(EXT3_TAG "%s", text.c_str());
+	}
 	else if (key == "PLAYBACK_PAUSE")
 	{
 		if (!v.getInt("sts"))
@@ -1515,9 +1709,9 @@ void eServiceExt3::handleLine(const std::string &line)
 		}
 	}
 	else if (key == "PLAYBACK_OPEN" || key == "OUTPUT_OPEN")
-		eDebug(EXT3_TAG "%s", text.c_str());
+		eTrace(EXT3_TAG "%s", text.c_str());
 	else if (key == "PLAYBACK_STOP" || key == "PLAYBACK_SEEK" || key == "PLAYBACK_SEEK_ABS" || key == "s_c" || key == "s_s" || key == "BR" ||
-		key == "EXTENDED" || key == "log" || key == "c_l" || key == "a_m")
+		key == "EXTENDED" || key == "c_l" || key == "a_m")
 	{
 	}
 }
@@ -1538,7 +1732,7 @@ void eServiceExt3::poll()
 		std::ifstream f1("/proc/stb/vmpeg/0/eotf"), f2("/proc/stb/vmpeg/0/gamma");
 		std::getline(f1, eotf);
 		std::getline(f2, gamma);
-		eDebug(EXT3_TAG "video driver: eotf '%s', gamma '%s' (player says gamma %d)", eotf.c_str(), gamma.c_str(), m_gamma);
+		eTrace(EXT3_TAG "video driver: eotf '%s', gamma '%s' (player says gamma %d)", eotf.c_str(), gamma.c_str(), m_gamma);
 		/* the HDMI side: what the box was told to send (hdmi_hdrtype, hdr10_support) and what the TV can take */
 		static const char *procs[] = { "/proc/stb/video/hdmi_hdrtype", "/proc/stb/hdmi/hdr10_support", "/proc/stb/hdmi/hlg_support", "/proc/stb/hdmi/hdr10_support_choices", "/proc/stb/video/hdmi_colorspace", "/proc/stb/video/hdmi_colorimetry",
 			"/proc/stb/vmpeg/0/framerate", "/proc/stb/vmpeg/0/fallback_framerate", "/proc/stb/vmpeg/0/progressive", "/proc/stb/video/videomode", "/proc/stb/video/videomode_24hz" };
@@ -1547,7 +1741,7 @@ void eServiceExt3::poll()
 			std::string v;
 			std::ifstream f(procs[i]);
 			if (f && std::getline(f, v))
-				eDebug(EXT3_TAG "%s: '%s'", procs[i], v.c_str());
+				eTrace(EXT3_TAG "%s: '%s'", procs[i], v.c_str());
 		}
 	}
 	if (m_tick % 5 == 0)
@@ -1714,8 +1908,27 @@ int eServiceExt3::getInfo(int w)
 	case sTimeCreate:
 	case sIsCrypted:
 		return 0;
-	case sVideoPID: case sAudioPID: case sPCRPID: case sPMTPID: case sTXTPID: case sSID: case sONID: case sTSID: case sNamespace:
+	case sSID: return m_ref.getData(1);
+	case sVideoPID: case sAudioPID: case sPCRPID: case sPMTPID: case sTXTPID: case sONID: case sTSID: case sNamespace:
 		return -1;
+	/* the kinds of the answers, as servicemp3 and serviceapp give them: strings come from getInfoString, objects from getInfoObject */
+	case sTagTitle: case sTagArtist: case sTagAlbum: case sTagTitleSortname: case sTagArtistSortname: case sTagAlbumSortname:
+	case sTagDate: case sTagComposer: case sTagGenre: case sTagComment: case sTagExtendedComment: case sTagLocation:
+	case sTagHomepage: case sTagDescription: case sTagVersion: case sTagISRC: case sTagOrganization: case sTagCopyright:
+	case sTagCopyrightURI: case sTagContact: case sTagLicense: case sTagLicenseURI: case sTagCodec: case sTagAudioCodec:
+	case sTagVideoCodec: case sTagEncoder: case sTagLanguageCode: case sTagKeywords: case sTagChannelMode: case sUser+12:
+		return resIsString;
+	case sTagTrackGain: case sTagTrackPeak: case sTagAlbumGain: case sTagAlbumPeak: case sTagReferenceLevel:
+	case sTagBeatsPerMinute: case sTagImage: case sTagPreviewImage: case sTagAttachment:
+		return resIsPyObject;
+	case sTagTrackNumber: return fileTagNumber("track", 0);
+	case sTagTrackCount: return fileTagNumber("track", 1);
+	case sTagAlbumVolumeNumber: return fileTagNumber("disc", 0);
+	case sTagAlbumVolumeCount: return fileTagNumber("disc", 1);
+	case sTagBitrate: case sTagNominalBitrate: return fileTagNumber("bitrate", 0);
+	case sTagMinimumBitrate: case sTagMaximumBitrate: case sTagSerial: case sTagEncoderVersion: case sTagCRC:
+		return 0;
+	case sBuffer: return resNA;
 	}
 	return iServiceInformation::getInfo(w);
 }
@@ -1725,7 +1938,34 @@ std::string eServiceExt3::getInfoString(int w)
 	switch (w)
 	{
 	case sServiceref: return m_ref.toString();
-	case sProvider: return "ffmpeg";
+	case sProvider:
+		if (m_ref.path.find("://") != std::string::npos)
+			return m_ref.prov.empty() ? "IPTV" : m_ref.prov;
+		return "FILE";
+	/* what the stream says now (radio text, ICY) comes before the tags of the file */
+	case sTagTitle: return m_tag_title.empty() ? fileTag("title") : m_tag_title;
+	case sTagArtist: return m_tag_artist.empty() ? fileTag("artist") : m_tag_artist;
+	case sTagComment: return m_tag_comment.empty() ? fileTag("comment") : m_tag_comment;
+	case sTagAlbum: return fileTag("album");
+	case sTagTitleSortname: return fileTag("title-sort");
+	case sTagArtistSortname: return fileTag("artist-sort");
+	case sTagAlbumSortname: return fileTag("album-sort");
+	case sTagDate:
+	{
+		/* the year, as servicemp3 */
+		std::string d = fileTag("date");
+		return d.size() > 4 ? d.substr(0, 4) : d;
+	}
+	case sTagComposer: return fileTag("composer");
+	case sTagGenre: return fileTag("genre");
+	case sTagCopyright: return fileTag("copyright");
+	case sTagEncoder: return fileTag("encoder");
+	case sTagLanguageCode: return fileTag("language");
+	case sTagDescription: return fileTag("description");
+	case sTagOrganization: return fileTag("publisher");
+	case sTagISRC: return fileTag("isrc");
+	case sTagKeywords: return fileTag("keywords");
+	case sUser+12: return m_error_message;
 	case sVideoInfo:
 	{
 		char buff[100];
@@ -1765,6 +2005,41 @@ std::string eServiceExt3::getInfoString(int w)
 	}
 	}
 	return iServiceInformation::getInfoString(w);
+}
+
+std::string eServiceExt3::fileTag(const char *key) const
+{
+	std::map<std::string, std::string>::const_iterator i = m_file_tags.find(key);
+	return i == m_file_tags.end() ? std::string() : i->second;
+}
+
+/* "3/12": part 0 is the 3, part 1 the 12; a plain number has only part 0 */
+int eServiceExt3::fileTagNumber(const char *key, int part) const
+{
+	std::string t = fileTag(key);
+	if (t.empty())
+		return 0;
+	if (!part)
+		return atoi(t.c_str());
+	size_t slash = t.find('/');
+	return slash == std::string::npos ? 0 : atoi(t.c_str() + slash + 1);
+}
+
+ePtr<iServiceInfoContainer> eServiceExt3::getInfoObject(int w)
+{
+	const char *key = NULL;
+	switch (w)
+	{
+	case sTagTrackGain: key = "rg_track_gain"; break;
+	case sTagTrackPeak: key = "rg_track_peak"; break;
+	case sTagAlbumGain: key = "rg_album_gain"; break;
+	case sTagAlbumPeak: key = "rg_album_peak"; break;
+	case sTagBeatsPerMinute: key = "bpm"; break;
+	}
+	/* "-6.5 dB" and "0.98" are both read by atof */
+	double value = key ? atof(fileTag(key).c_str()) : 0.0;
+	ePtr<iServiceInfoContainer> container = new eExt3InfoContainer(value);
+	return container;
 }
 
 /* ---- audio */
@@ -1922,7 +2197,7 @@ RESULT eServiceExt3::enableSubtitles(iSubtitleUser *user, SubtitleTrack &track)
 	m_sub_cached = m_sub_current;
 	setCacheEntry(false, m_sub_current);
 	const SubStream &s = m_subs[m_sub_current];
-	eDebug(EXT3_TAG "enable subtitle %d: %s %s lang=%s id=%d", m_sub_current, s.description.c_str(), s.path.c_str(), s.language.c_str(), s.id);
+	eTrace(EXT3_TAG "enable subtitle %d: %s %s lang=%s id=%d", m_sub_current, s.description.c_str(), s.path.c_str(), s.language.c_str(), s.id);
 	if (!s.path.empty())
 	{
 		/* an external file: its cues are all loaded and shown by the clock of the player */
@@ -1958,7 +2233,7 @@ RESULT eServiceExt3::enableSubtitles(iSubtitleUser *user, SubtitleTrack &track)
 			if (!p.text.empty())
 				m_text_pages.insert(std::make_pair(p.end_ms, p));
 		}
-		eDebug(EXT3_TAG "loaded %d subtitle cues from %s", (int)m_text_pages.size(), s.path.c_str());
+		eTrace(EXT3_TAG "loaded %d subtitle cues from %s", (int)m_text_pages.size(), s.path.c_str());
 		m_sub_timer->start(1, true);
 	}
 	else
@@ -2086,10 +2361,20 @@ void eServiceExt3::showGraphicCue(const GraphicCue &cue)
 /* ------------------------------------------------------------------ eServiceExt3Record */
 
 eServiceExt3Record::eServiceExt3Record(const eServiceReference &ref)
-	: m_ref(ref), m_state(stateIdle), m_error(0), m_simulate(false), m_pump(eApp, 1, "ext3record"),
+	: m_ref(ref), m_state(stateIdle), m_error(0), m_simulate(false), m_pump(eApp, 1, "ffrecord"),
 	  m_link(NULL), m_thread(NULL), m_tstate(new eExt3ThreadState())
 {
-	parsePath(ref.path, m_url, m_useragent, m_headers);
+	std::vector<std::string> playerArgs;
+	parsePath(ref.path, m_url, m_useragent, m_headers, &playerArgs);
+	/* the DASH keys and representations of the url, as options of the demuxer of the recorder (-5 -6 -7 -0 -1 of the player) */
+	for (size_t i = 0; i + 1 < playerArgs.size(); i += 2)
+	{
+		const std::string &f = playerArgs[i];
+		const char *name = f == "-5" ? "cenc_decryption_key" : f == "-6" ? "cenc_decryption_video_key" :
+			f == "-7" ? "cenc_decryption_audio_key" : f == "-0" ? "video_rep_index" : f == "-1" ? "audio_rep_index" : NULL;
+		if (name && playerArgs[i + 1].find('\n') == std::string::npos)
+			m_options += std::string(name) + "=" + playerArgs[i + 1] + "\n";
+	}
 	CONNECT(m_pump.recv_msg, eServiceExt3Record::gotMessage);
 }
 
@@ -2107,7 +2392,7 @@ RESULT eServiceExt3Record::connectEvent(const sigc::slot<void(iRecordableService
 
 RESULT eServiceExt3Record::prepare(const char *filename, time_t begTime, time_t endTime, int eit_event_id, const char *name, const char *descr, const char *tags, bool descramble, bool recordecm, int packetsize)
 {
-	eDebug(EXT3_TAG "record prepare %s", filename);
+	eTrace(EXT3_TAG "record prepare %s", filename);
 	if (m_state != stateIdle)
 		return -1;
 	m_filename = filename;
@@ -2140,7 +2425,7 @@ namespace {
 struct RecordThreadArgs
 {
 	const Ext3PlayerApi *api;
-	std::string url, useragent, headers, filename;
+	std::string url, useragent, headers, options, filename;
 	eExt3Link *link;
 	std::shared_ptr<eExt3ThreadState> state;
 	void *context;
@@ -2172,13 +2457,14 @@ RESULT eServiceExt3Record::start(bool simulate)
 		/* this recording holds the connection, playback of the same url reads it from a loopback port */
 		m_stream = eSharedStream::create(m_ref.path);
 		if (m_stream)
-			eDebug(EXT3_TAG "recording %s, sharing its connection with playback", m_ref.path.c_str());
+			eTrace(EXT3_TAG "recording %s, sharing its connection with playback", m_ref.path.c_str());
 	}
 	RecordThreadArgs *ta = new RecordThreadArgs();
 	ta->api = m_module->api();
 	ta->url = m_url;
 	ta->useragent = m_useragent;
 	ta->headers = m_headers;
+	ta->options = m_options;
 	ta->filename = m_filename;
 	ta->link = m_link;
 	ta->state = m_tstate;
@@ -2187,14 +2473,14 @@ RESULT eServiceExt3Record::start(bool simulate)
 	ta->feed = m_stream ? feedCallback : NULL;
 	ta->feed_context = m_stream.get();
 	m_state = stateRecording;
-	m_thread = g_thread_new("ext3record", recordThread, ta);
+	m_thread = g_thread_new("ffrecord", recordThread, ta);
 	return 0;
 }
 
 gpointer eServiceExt3Record::recordThread(gpointer data)
 {
 	RecordThreadArgs *ta = static_cast<RecordThreadArgs*>(data);
-	int ret = ta->api->record(ta->url.c_str(), ta->useragent.c_str(), ta->headers.c_str(), ta->filename.c_str(), &ta->state->stop, ta->cb, ta->context, ta->feed, ta->feed_context);
+	int ret = ta->api->record(ta->url.c_str(), ta->useragent.c_str(), ta->headers.c_str(), ta->options.c_str(), ta->filename.c_str(), &ta->state->stop, ta->cb, ta->context, ta->feed, ta->feed_context);
 	eExt3Msg m;
 	m.type = eExt3Msg::msgEnded;
 	m.value = ret;
@@ -2227,7 +2513,7 @@ void eServiceExt3Record::gotMessage(const eExt3Msg &m)
 			m_event((iRecordableService*)this, evRecordRunning);
 			break;
 		case EXT3_REC_RECONNECT:
-			eDebug(EXT3_TAG "record: the source is gone, connecting again (%d)", m.value2);
+			eTrace(EXT3_TAG "record: the source is gone, connecting again (%d)", m.value2);
 			break;
 		case EXT3_REC_FAILED:
 			eDebug(EXT3_TAG "record failed (%d)", m.value2);
@@ -2240,7 +2526,7 @@ void eServiceExt3Record::gotMessage(const eExt3Msg &m)
 			m_event((iRecordableService*)this, evRecordWriteError);
 			break;
 		case EXT3_REC_ENDED:
-			eDebug(EXT3_TAG "record: the source ended");
+			eTrace(EXT3_TAG "record: the source ended");
 			m_event((iRecordableService*)this, evRecordStopped);
 			break;
 		}
