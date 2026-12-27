@@ -21,7 +21,6 @@ from Screens.PluginBrowser import PluginBrowserSummary
 from Screens.Screen import Screen
 from Screens.Setup import Setup
 from Screens.TextBox import TextBox
-from Tools.BoundFunction import boundFunction
 from Tools.Notifications import AddPopupWithCallback
 
 from . import getMountChoices, getMountDefault
@@ -29,6 +28,7 @@ from . import getMountChoices, getMountDefault
 autoBackupManagerTimer = None
 SETTINGSRESTOREQUESTIONID = "RestoreSettingsNotification"
 PLUGINRESTOREQUESTIONID = "RestorePluginsNotification"
+PLUGINRESTORERESULTID = "RestorePluginsResultNotification"
 NOPLUGINS = "NoPluginsNotification"
 defaultprefix = SystemInfo["distro"][4:]
 
@@ -90,61 +90,63 @@ BackupTime = 0
 
 
 class PluginInstaller:
+	# installs the packages with one opkg command and calls callback(notRestored) with the requested packages that are still not installed
 	def __init__(self, packages, callback):
 		self.packages = packages
 		self.callback = callback
-		self.index = 0
 		self.process = None
+		self.lastProgress = None
 		self.console = Console(binary=True)
 		self.timer = eTimer()
 
 	def start(self):
-		self.installNextPackage()
+		# --continue-on-error (opkg r15 from oe-alliance-core): a package that can't be installed is skipped and the others are still installed
+		# opkg reports the skipped packages on stderr, which Console does not read, so it is merged into the output for the log
+		cmd = ["/bin/sh", "/bin/sh", "-c", 'exec opkg --continue-on-error install "$@" 2>&1', "opkg"] + self.packages
+		print(f"[BackupManager] Console command:{cmd}")
+		self.lastProgress = self.getProgress()
+		self.timer.callback.append(self.checkProgress)
+		self.timer.start(300000, True)
+		self.process = self.console.ePopen(cmd, self.packagesInstalled)
 
-	def installNextPackage(self):
-		cmd = ["opkg", "opkg", "install", self.packages[self.index]]
-		print(f"[BackupManager] Console command:{cmd} index:{self.index}")
-		self.startInstallTimer()
-		self.process = self.console.ePopen(cmd, self.packageInstalled, extra_args=[self.index])
+	def getProgress(self):
+		return stat("/var/lib/opkg/info").st_mtime_ns
 
-	def startInstallTimer(self):
-		self.timer.stop()
+	def checkProgress(self):
+		progress = self.getProgress()
+		if progress != self.lastProgress:
+			self.lastProgress = progress
+			self.timer.start(300000, True)  # 5 mins, if no package is installed in that time something is wrong, so abort
+			return
+		print("[BackupManager] timed out restoring plugins")
 		del self.timer.callback[:]
-		self.timer.callback.append(boundFunction(self.installTimedOut, self.index))
-		self.timer.start(300000, True)  # 5 mins, if no activity in that time something is wrong, so abort
-
-	def packageInstalled(self, result, retval, extra_args):
-		if extra_args[0] != self.index:
-			return  # avoid race possibility
-		self.timer.stop()
-		if result:
-			print("[BackupManager] opkg install result:\n", result.decode(errors="ignore"))
-		self.continuePackageInstall()
-
-	def continuePackageInstall(self):
-		self.process = None
-		self.index += 1
-		if self.index < len(self.packages):
-			self.installNextPackage()
-		else:
-			print("[BackupManager] Plugin restore finished")
-			self.callback()
-
-	def installTimedOut(self, index):
-		if index != self.index:
-			print("[BackupManager] ignoring stale timeout", index, self.index)
-			return  # avoid race possibility
-
-		self.timer.stop()
-		del self.timer.callback[:]
-
-		# kill the running opkg process
-		if self.process and self.process.container:
-			self.process.container.kill()
-		print("[BackupManager] timed out restoring", self.packages[index])
-
-		self.timer.callback.append(self.continuePackageInstall)
+		self.timer.callback.append(self.abort)
 		self.timer.start(30000, True)  # 30 secs for the process to exit
+		self.process.container.sendCtrlC()
+
+	def abort(self):
+		self.process.container.kill()
+		self.finished()
+
+	def packagesInstalled(self, result, retval, extra_args):
+		print(f"[BackupManager] opkg install retval:{retval} result:\n", result.decode(errors="ignore"))
+		self.finished()
+
+	def finished(self):
+		self.timer.stop()
+		del self.timer.callback[:]
+		self.process = None
+		self.console.ePopen(["opkg", "opkg", "list-installed"], self.checkInstalled)
+
+	def checkInstalled(self, result, retval, extra_args):
+		# check the result rather than parse the opkg messages: opkg does not report every failure with "Skipping"
+		installed = opkgPackages(result.decode(errors="ignore"))
+		requested = [path.basename(p).split("_")[0] if p.endswith(".ipk") else p for p in self.packages]  # ipk files from the extra plugins folder are name_version_arch.ipk
+		notRestored = [p for p in requested if p not in installed]
+		if notRestored:
+			print("[BackupManager] plugins not restored:", notRestored)
+		print("[BackupManager] Plugin restore finished")
+		self.callback(notRestored)
 
 
 def feedsStatus(result):  # result is the output of "opkg update"
@@ -676,8 +678,20 @@ class VIXBackupManager(Screen):
 			print("[BackupManager] Restoring Stage 5: plugin restore not requested")
 			self.Stage6()
 
-	def Stage5Complete(self):
+	def Stage5Complete(self, notRestored):
 		self.didPluginsRestore = True
+		if notRestored:  # the job waits for Stage5Completed, so the reboot follows when the popup is closed
+			AddPopupWithCallback(
+				self.Stage5Reported,
+				_("These plugins could not be restored:\n%s") % "\n".join(notRestored),
+				MessageBox.TYPE_INFO,
+				30,
+				PLUGINRESTORERESULTID
+			)
+		else:
+			self.Stage5Reported()
+
+	def Stage5Reported(self, *args):
 		self.Stage5Completed = True
 		print("[BackupManager] Restoring Stage 5: Completed")
 

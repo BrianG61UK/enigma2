@@ -66,6 +66,7 @@
 
 #include "common.h"
 #include "misc.h"
+#include "hisi_ao.h"
 #include "debug.h"
 #include "aac.h"
 #include "pcm.h"
@@ -1669,6 +1670,8 @@ static char* VideoCodec2Encoding(int32_t codec_id, int32_t *version)
 }
 
 static int TrueHDPassthrough(void);
+static int HisiPassthrough(int32_t codec_id);
+static int HisiSetToDownmix(void);
 
 static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extradata, int extradata_size, int profile, int32_t *version)
 {
@@ -1718,6 +1721,8 @@ static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extra
     case AV_CODEC_ID_EAC3:
         return  (eac3_software_decode) ? "A_IPCM" : "A_EAC3";
     case AV_CODEC_ID_DTS:
+        if (HisiPassthrough(codec_id))
+            return HISI_AO_DTS;
         return (dts_software_decode) ? "A_IPCM" : "A_DTS";
     case AV_CODEC_ID_WMAV1:
         return "A_IPCM";
@@ -1736,6 +1741,8 @@ static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extra
      * still decoded there for -K and when it is to be transcoded */
     case AV_CODEC_ID_TRUEHD:
     case AV_CODEC_ID_MLP:
+        if (AV_CODEC_ID_TRUEHD == codec_id && HisiPassthrough(codec_id))
+            return HISI_AO_TRUEHD;
         return TrueHDPassthrough() ? "A_TRUEHD" : "A_IPCM";
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 21, 100)
     /* no receiver decodes AC-4: always the software decoder */
@@ -3954,6 +3961,33 @@ static int TrueHDPassthrough(void)
     return STB_GTXCOMBO == GetSTBType() && !pcm_audio_export_enabled && !truehd_ac3_transcode;
 }
 
+static int HisiSetToDownmix(void)
+{
+    char mode[16] = "";
+    FILE *file = fopen("/proc/stb/audio/ac3", "r");
+
+    if (!file)
+        return 0;
+    if (!fgets(mode, sizeof(mode), file))
+        mode[0] = 0;
+    fclose(file);
+    return 0 == strncmp(mode, "downmix", 7);
+}
+
+/* TrueHD and DTS to the HiSilicon audio track (output/hisi_ao.c): a receiver
+ * set to passthrough, and nothing asked for that needs the audio decoded */
+static int HisiPassthrough(int32_t codec_id)
+{
+    if (pcm_audio_export_enabled || stereo_software_decoder)
+        return 0;
+    if (AV_CODEC_ID_TRUEHD == codec_id ? truehd_ac3_transcode : (dts_ac3_transcode || dts_software_decode))
+        return 0;
+    /* for a comparison: DTS on the DVB audio device */
+    if (AV_CODEC_ID_DTS == codec_id && 0 == access("/tmp/ffplayer_dts_dvb", F_OK))
+        return 0;
+    return HisiAoAvailable();
+}
+
 /* the encoders of the linked FFmpeg: AUDIO_XCODE_AC3 | AUDIO_XCODE_AAC | AUDIO_XCODE_EAC3 */
 int32_t audio_transcode_caps(void)
 {
@@ -4070,6 +4104,13 @@ static int AudioTranscoderSetupTrack(Track_t *track, uint32_t avIdx, AVStream *s
     int target = AudioTranscoderTarget(stream, encoding);
     const AVCodec *codec;
     AVCodecContext *c;
+    const enum AVCodecID id = get_codecpar(stream)->codec_id;
+
+    /* always logged: whether a DTS / TrueHD track is to be transcoded */
+    if (id == AV_CODEC_ID_DTS || id == AV_CODEC_ID_TRUEHD || id == AV_CODEC_ID_MLP)
+        ffmpeg_err("audio stream %d %s: transcode target %d (dts %d, truehd %d, pcm export %d, encoders 0x%x)\n",
+                   track->Id, encoding, target, (int)dts_ac3_transcode, (int)truehd_ac3_transcode,
+                   (int)pcm_audio_export_enabled, (unsigned)audio_transcode_caps());
 
     if (!target)
         return 0;
@@ -4294,7 +4335,8 @@ static int AudioTranscoderInit(AudioTranscoder_t *state, const AVFrame *in)
     state->out_channels = channels;
     state->base_pts = INVALID_PTS_VALUE;
     state->sent = 0;
-    ffmpeg_printf(1, "audio transcoder ready: %s %d channels %d Hz %d kbit/s\n",
+    /* always logged: the channels in and out tell where a channel count is lost */
+    ffmpeg_err("audio transcoder ready: %d channels in, %s %d channels %d Hz %d kbit/s\n", state->in_channels,
                   codec->name, channels, enc->sample_rate, (int)(enc->bit_rate / 1000));
     return 0;
 }
@@ -5792,6 +5834,18 @@ static void FFMPEGThread(Context_t *context)
                                 out_sample_rate = *rate ? *rate : 44100;
                             }
 
+                            /* HiSilicon set to downmix: the multichannel and high
+                             * rate PCM of TrueHD/MLP does not play there. In any
+                             * other setting the channels stay, the box may encode
+                             * them again (Dolby Digital +) */
+                            const int32_t hisi_truehd = STB_HISILICON == GetSTBType() &&
+                                (AV_CODEC_ID_TRUEHD == c->codec_id || AV_CODEC_ID_MLP == c->codec_id) &&
+                                HisiSetToDownmix();
+                            if (hisi_truehd)
+                            {
+                                out_sample_rate = 48000;
+                            }
+
                             swr = swr_alloc();
                             if (!swr)
                             {
@@ -5816,7 +5870,7 @@ static void FFMPEGThread(Context_t *context)
                             out_channel_layout = c->channel_layout;
 #endif
 
-                            uint8_t downmix = stereo_software_decoder && out_channels > 2 ? 1 : 0;
+                            uint8_t downmix = (stereo_software_decoder || hisi_truehd) && out_channels > 2 ? 1 : 0;
 #ifdef __sh__
                             // player2 won't play mono
                             if (out_channel_layout == AV_CH_LAYOUT_MONO)
@@ -5870,6 +5924,10 @@ static void FFMPEGThread(Context_t *context)
                             av_opt_set_int(swr, "in_sample_fmt",		c->sample_fmt,		0);
                             av_opt_set_int(swr, "out_sample_fmt",		AV_SAMPLE_FMT_S16,	0);
 
+
+                            /* always logged: audio that goes out as PCM */
+                            ffmpeg_err("PCM output: codec %d, %d channels in, %d out, %d Hz\n", (int)c->codec_id,
+                                       (int)in_channels, (int)out_channels, (int)out_sample_rate);
 
                             e = swr_init(swr);
                             if (e < 0)
@@ -7876,6 +7934,11 @@ static int32_t update_tracks(Context_t *context, char *filename, int32_t initial
                     {
                         track.frame_rate = (uint32_t)(1000 * (int64_t)stream->r_frame_rate.num / stream->r_frame_rate.den);
                     }
+
+                    /* always logged: the display mode follows this rate */
+                    ffmpeg_err("video frame rate %u (average %d/%d, stream %d/%d)\n", (unsigned)track.frame_rate,
+                               stream->avg_frame_rate.num, stream->avg_frame_rate.den,
+                               stream->r_frame_rate.num, stream->r_frame_rate.den);
 
                     /* fixme: revise this */
                     if (track.frame_rate < 23970)

@@ -47,6 +47,7 @@
 #include "debug.h"
 #include "output.h"
 #include "writer.h"
+#include "hisi_ao.h"
 #include "misc.h"
 #include "pes.h"
 
@@ -738,6 +739,29 @@ int LinuxDvbEac3RestartState(void)
     return __sync_bool_compare_and_swap(&eac3Restart, 2, 0) ? 2 : 0;
 }
 
+/* Not under LinuxDVBmutex: the caller is the hi_ao output thread, and closing
+ * waits for that thread. */
+int LinuxDvbAudioHold(int hold)
+{
+    const int fd = audiofd;
+
+    if (fd < 0)
+        return -1;
+    if (hold)
+        return ioctl(fd, AUDIO_STOP, NULL);
+    if (ioctl(fd, AUDIO_PLAY, 0) < 0)
+        return -1;
+    return ioctl(fd, AUDIO_CONTINUE, 0);
+}
+
+/* for hisi_ao.c, which paces its audio by the picture; no mutex, the caller
+ * is a thread that is joined while it is held */
+int LinuxDvbVideoPts(unsigned long long *pts)
+{
+    int fd = videofd;
+    return (fd != -1 && ioctl(fd, VIDEO_GET_PTS, pts) == 0) ? 0 : -1;
+}
+
 static int LinuxDvbMapBypassMode(int bypass, bool primary)
 {
     if (STB_DREAMBOX == GetSTBType()) {
@@ -1032,6 +1056,11 @@ int LinuxDvbClose(Context_t  *context, char *type)
     uint8_t audio = !strcmp("audio", type);
 
     linuxdvb_printf(10, "v%d a%d\n", video, audio);
+
+    /* the process must not end holding the audio track of the SoC: what plays
+     * next on the DVB audio device gets no bitstream passthrough then */
+    if (audio)
+        HisiAoRelease();
 
     /* closing stand alone is not allowed, so prevent
      * user from closing and don't call stop. stop will
@@ -1405,6 +1434,8 @@ int LinuxDvbPlay(Context_t  *context, char *type) {
         linuxdvb_printf(20, "0 A %s\n", Encoding);
 
         writer = getWriter(Encoding);
+        if (writer && Encoding && 0 == strncmp(Encoding, "A_HIAO/", 7))
+            HisiAoPrepare();
         dts_hd_pending = writer && AUDIOTYPE_DTS == writer->caps->dvbStreamType && LinuxDvbDtsHdModeUsable();
 
         if (writer == NULL)
@@ -1872,6 +1903,9 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
                     linuxdvb_err("failed to obtain audio encoding\n");
                     ret = cERR_LINUXDVB_ERROR;
                 }
+                /* hi_ao.c: drops what is queued from before the seek */
+                if (writer && writer->reset && 0 == strncmp(encoding, "A_HIAO/", 7))
+                    writer->reset();
                 if (writer && writer->caps->dvbStreamType == AUDIOTYPE_RAW)
                 {
                     if (writer->reset)
