@@ -1,5 +1,5 @@
 /*
- * TrueHD and DTS(-HD) passthrough on HiSilicon receivers, the way hiplayer
+ * TrueHD passthrough on HiSilicon receivers, the way hiplayer
  * does it: not through the DVB audio device but as an audio track of the SoC
  * (/dev/hi_ao, through libhi_msp.so). The IEC 61937 bursts come from the
  * passthrough codecs of the receiver (libHA.AUDIO.*PASSTHROUGH).
@@ -40,7 +40,6 @@
 #include "misc.h"
 #include "writer.h"
 #include "hisi_ao.h"
-#include "writer/mipsel/dts_frame.h"
 
 #define HISI_LIBDIR       "/usr/lib/hisilicon/"
 #define QUEUE_MAX_BYTES   (16 * 1024 * 1024)
@@ -97,7 +96,7 @@ typedef struct {
     ha_decode_t  decode;
 } ha_codec_t;
 
-enum { KIND_DTS, KIND_TRUEHD, KIND_AC3, KIND_EAC3 };
+enum { KIND_TRUEHD, KIND_AC3, KIND_EAC3 };
 
 typedef struct packet_s {
     struct packet_s *next;
@@ -114,10 +113,11 @@ static int32_t (*snd_open)(int, void *);
 static int32_t (*snd_get_track_attr)(int, void *);
 static int32_t (*snd_create_track)(int, void *, uint32_t *);
 static int32_t (*snd_destroy_track)(uint32_t);
+static int32_t (*snd_start)(uint32_t);
 static int32_t (*snd_send)(uint32_t, hisi_frame_t *);
 static int32_t (*snd_get_attr)(uint32_t, void *);
 static int32_t (*snd_set_attr)(uint32_t, void *);
-static ha_codec_t codec_truehd, codec_dts;
+static ha_codec_t codec_truehd;
 static uint32_t former_master = NO_TRACK;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -179,11 +179,11 @@ static int load_libraries(void)
     snd_send = dlsym(msp, "HI_UNF_SND_SendTrackData");
     snd_get_attr = dlsym(msp, "HI_UNF_SND_GetTrackAttr");
     snd_set_attr = dlsym(msp, "HI_UNF_SND_SetTrackAttr");
+    snd_start = dlsym(msp, "HI_MPI_AO_Track_Start");
 
     return sys_init && snd_init && snd_get_open_attr && snd_open && snd_get_track_attr &&
            snd_create_track && snd_destroy_track && snd_send &&
-           load_codec(HISI_LIBDIR "libHA.AUDIO.TRUEHDPASSTHROUGH.decode.so", &codec_truehd) &&
-           load_codec(HISI_LIBDIR "libHA.AUDIO.DTSPASSTHROUGH.decode.so", &codec_dts);
+           load_codec(HISI_LIBDIR "libHA.AUDIO.TRUEHDPASSTHROUGH.decode.so", &codec_truehd);
 }
 
 int HisiAoAvailable(void)
@@ -274,6 +274,23 @@ static void restore_master(void)
     find_master("after");
 }
 
+/* A new track is stopped until the first burst is sent, and the driver moves the
+ * master role only away from a stopped track: start ours at once, so that the
+ * player daemon cannot take the role back before there is something to play */
+static int32_t create_track(void *attr, uint32_t *track)
+{
+    const int32_t ret = snd_create_track(0, attr, track);
+
+    if (ret == 0)
+    {
+        if (snd_start)
+            ao_log("track 0x%x started: 0x%x", (unsigned)*track, (unsigned)snd_start(*track));
+        else
+            ao_log("track 0x%x not started: no HI_MPI_AO_Track_Start", (unsigned)*track);
+    }
+    return ret;
+}
+
 static int open_track(uint32_t *track)
 {
     static int opened, holds;
@@ -295,7 +312,7 @@ static int open_track(uint32_t *track)
     former_master = find_master("before");
     ret = snd_get_track_attr(TRACK_MASTER, track_attr);
     if (ret == 0)
-        ret = snd_create_track(0, track_attr, track);
+        ret = create_track(track_attr, track);
     /* refused while the other track is the master, not every time: take the
      * role from that one first */
     if (ret != 0 && former_master != NO_TRACK && snd_set_attr)
@@ -306,7 +323,7 @@ static int open_track(uint32_t *track)
                (unsigned)former_master, (unsigned)demoted);
         ret = snd_get_track_attr(TRACK_MASTER, track_attr);
         if (ret == 0)
-            ret = snd_create_track(0, track_attr, track);
+            ret = create_track(track_attr, track);
         if (ret != 0 && demoted == 0)
             set_track_type(former_master, TRACK_MASTER);
     }
@@ -319,7 +336,7 @@ static int open_track(uint32_t *track)
         usleep(100000);
         ret = snd_get_track_attr(TRACK_MASTER, track_attr);
         if (ret == 0)
-            ret = snd_create_track(0, track_attr, track);
+            ret = create_track(track_attr, track);
         ao_log("with the DVB audio decoder stopped: 0x%x, started again: %d", (unsigned)ret,
                LinuxDvbAudioHold(0));
     }
@@ -347,6 +364,36 @@ void HisiAoPrepare(void)
 {
     if (!running && !have_track && HisiAoAvailable())
         have_track = open_track(&ao_track);
+}
+
+/* In case the player daemon has the master role after all (the track could not be
+ * started): the bursts are then accepted and nothing comes out. Looked at now and
+ * then, after a burst. */
+static void keep_master(void)
+{
+    static unsigned bursts, taken;
+    int32_t ret = -1;
+
+    if (bursts++ % 25 != 0 || !snd_get_attr || !snd_set_attr)
+        return;
+    if (snd_get_attr(ao_track, attr_of_track) != 0 || attr_of_track[0] == TRACK_MASTER)
+    {
+        taken = 0;
+        return;
+    }
+    if (taken >= 3)
+        return;
+    taken++;
+    ao_log("our track is no longer the master (type %u)", (unsigned)attr_of_track[0]);
+    find_master("lost");
+    /* the role moves only while the track which has it is stopped */
+    if (LinuxDvbAudioHold(1) == 0)
+    {
+        usleep(100000);
+        ret = set_track_type(ao_track, TRACK_MASTER);
+        ao_log("master taken back: 0x%x, decoder started again: %d", (unsigned)ret, LinuxDvbAudioHold(0));
+    }
+    find_master("now");
 }
 
 static int read_delay(void)
@@ -460,7 +507,13 @@ static void send_burst(uint32_t track, void *silence, void *bits, uint32_t sampl
     if (index <= 3 || index % 500 == 0)
     {
         const uint16_t *head_words = (const uint16_t *)bits;
+        unsigned long long video = 0;
 
+        if (LinuxDvbVideoPts(&video) != 0)
+            video = 0;
+        /* -1: none; in 90 kHz */
+        ao_log("burst %u: audio pts %lld, video pts %llu, %u bytes queued", (unsigned)index, (long long)pts,
+               video, (unsigned)queued);
         ao_log("burst %u: %u samples, %u bytes, header %04x %04x %04x %04x, send 0x%x", (unsigned)index,
                (unsigned)samples, (unsigned)bytes, head_words[0], head_words[1], head_words[2], head_words[3], (unsigned)sent);
     }
@@ -474,7 +527,7 @@ static void *output_thread(void *arg)
     /* HI_HADECODE_OPENPARAM_S as hiplayer sets it: decode mode 1, 2 channels,
      * interleaved, 16 bit, 48 kHz */
     static const uint32_t param[16] = { 1, 2, 1, 16, 48000 };
-    const ha_codec_t *codec = NULL;
+    const ha_codec_t *const codec = &codec_truehd;
     void *decoder = NULL;
     int delay_ms = read_delay();
     unsigned tries = 0;
@@ -524,20 +577,14 @@ static void *output_thread(void *arg)
             const uint32_t bytes = pack_dolby(packet->data, packet->len, packet->kind == KIND_EAC3, bits);
 
             if (have_track && bytes)
+            {
                 send_burst(ao_track, silence, bits, DOLBY_SAMPLES, bytes, packet->pts, gen, delay_ms);
+                keep_master();
+            }
             free(packet);
             continue;
         }
 
-        if (codec != (packet->kind == KIND_TRUEHD ? &codec_truehd : &codec_dts))
-        {
-            if (decoder)
-                codec->deinit(decoder);
-            decoder = NULL;
-            codec = packet->kind == KIND_TRUEHD ? &codec_truehd : &codec_dts;
-            filled = 0;
-            burst_pts = NO_PTS;
-        }
         if (!decoder && codec->init(&decoder, param) != 0)
         {
             ao_log("codec init failed");
@@ -560,7 +607,7 @@ static void *output_thread(void *arg)
         {
             ha_stream_t in;
             ha_output_t out;
-            uint32_t bytes, samples;
+            uint32_t bytes;
             size_t used;
             int32_t ret;
 
@@ -583,12 +630,11 @@ static void *output_thread(void *arg)
                 continue;
             }
 
-            samples = codec == &codec_truehd ? TRUEHD_SAMPLES : (bytes & 0xffff) / 4;
-            if (samples > PCM_SAMPLES_MAX)
-                samples = PCM_SAMPLES_MAX;
-
             if (have_track)
-                send_burst(ao_track, silence, bits, samples, bytes, burst_pts, gen, delay_ms);
+            {
+                send_burst(ao_track, silence, bits, TRUEHD_SAMPLES, bytes, burst_pts, gen, delay_ms);
+                keep_master();
+            }
             burst_pts = NO_PTS;
         }
     }
@@ -641,7 +687,6 @@ static int write_data(void *_call, int kind)
     WriterAVCallData_t *call = (WriterAVCallData_t *)_call;
     packet_t *packet;
     int waited = 0;
-    size_t padded;
 
     if (!call || !call->data || !call->len)
         return 0;
@@ -655,21 +700,14 @@ static int write_data(void *_call, int kind)
         running = 1;
     }
 
-    /* a lone DTS core frame of odd size (2013 bytes) is padded, as for the
-     * DVB audio device: see dts_frame.h */
-    padded = kind == KIND_DTS ? dts_core_aligned_size(call->data, call->len) : 0;
-
-    packet = malloc(sizeof(*packet) + (padded ? padded : call->len));
+    packet = malloc(sizeof(*packet) + call->len);
     if (!packet)
         return -1;
     packet->next = NULL;
     packet->pts = call->Pts == INVALID_PTS_VALUE ? NO_PTS : (int64_t)call->Pts;
-    packet->len = padded ? padded : call->len;
+    packet->len = call->len;
     packet->kind = kind;
-    if (padded)
-        dts_core_align(packet->data, padded, call->data, call->len);
-    else
-        memcpy(packet->data, call->data, call->len);
+    memcpy(packet->data, call->data, call->len);
 
     /* far ahead of the video: hold the reader back, but never for good */
     while (queued > QUEUE_MAX_BYTES && waited < 1000)
@@ -681,7 +719,11 @@ static int write_data(void *_call, int kind)
     pthread_mutex_lock(&lock);
     if (queued > QUEUE_MAX_BYTES)
     {
+        static unsigned full;
+
         pthread_mutex_unlock(&lock);
+        if (full++ % 100 == 0)
+            ao_log("queue full, audio at pts %lld dropped (%u so far)", (long long)packet->pts, full);
         free(packet);
         return (int)call->len;
     }
@@ -700,11 +742,6 @@ static int write_truehd(void *call)
     return write_data(call, KIND_TRUEHD);
 }
 
-static int write_dts(void *call)
-{
-    return write_data(call, KIND_DTS);
-}
-
 static int write_ac3(void *call)
 {
     return write_data(call, KIND_AC3);
@@ -717,7 +754,6 @@ static int write_eac3(void *call)
 
 /* the bypass mode is only what the unused DVB audio decoder is set to */
 static WriterCaps_t caps_truehd = { "hiao_truehd", eAudio, HISI_AO_TRUEHD, -1, AUDIOTYPE_AC3, -1 };
-static WriterCaps_t caps_dts = { "hiao_dts", eAudio, HISI_AO_DTS, -1, AUDIOTYPE_AC3, -1 };
 
 static WriterCaps_t caps_ac3 = { "hiao_ac3", eAudio, HISI_AO_AC3, -1, AUDIOTYPE_AC3, -1 };
 static WriterCaps_t caps_eac3 = { "hiao_eac3", eAudio, HISI_AO_EAC3, -1, AUDIOTYPE_AC3, -1 };
@@ -725,4 +761,4 @@ static WriterCaps_t caps_eac3 = { "hiao_eac3", eAudio, HISI_AO_EAC3, -1, AUDIOTY
 struct Writer_s WriterAudioHisiAoAC3 = { &reset, &write_ac3, NULL, &caps_ac3 };
 struct Writer_s WriterAudioHisiAoEAC3 = { &reset, &write_eac3, NULL, &caps_eac3 };
 struct Writer_s WriterAudioHisiAoTrueHD = { &reset, &write_truehd, NULL, &caps_truehd };
-struct Writer_s WriterAudioHisiAoDTS = { &reset, &write_dts, NULL, &caps_dts };
+
