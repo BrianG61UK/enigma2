@@ -496,6 +496,9 @@ void eEPGCache::sectionRead(const uint8_t *data, int source, eEPGChannelData *ch
 
 	time_t start_time = parseDVBtime((const uint8_t*)eit_event + 2);
 	time_t now = ::time(0);
+	// Imported data (e.g. XMLTV) may include past events: keep those still inside the
+	// configured EPG history period, matching what cleanLoop() retains.
+	time_t oldest_end = source == EPG_IMPORT ? now - (time_t)historySeconds : now;
 
 	// Set a flag in the channel to signify that the source is available
 	if ( start_time != 3599 && start_time > -1 && channel)
@@ -520,7 +523,7 @@ void eEPGCache::sectionRead(const uint8_t *data, int source, eEPGChannelData *ch
 		if (source == NOWNEXT && !getIsWhitelisted(service))
 					goto next;			
 		if ((start_time != 3599) &&  // NVOD Service
-			(now <= (start_time+duration)) &&  // skip old events
+			(oldest_end <= (start_time+duration)) &&  // skip old events
 			(start_time < (now+28*24*60*60)) &&  // no more than 4 weeks in future
 			((onid != 1714) || (duration != (24*3600-1))))  // PlatformaHD invalid event
 		{
@@ -545,6 +548,26 @@ void eEPGCache::sectionRead(const uint8_t *data, int source, eEPGChannelData *ch
 			}
 
 			// eDebug("[eEPGCache] Created event %04X at %ld.", new_evt->getEventID(), new_start);
+
+			// Broadcast EIT must not displace imported events. These are stored with type
+			// PRIVATE (0), as eventData::type cannot hold the EPG_IMPORT bit. The ID check
+			// below only protects them from an EIT event which happens to reuse the ID.
+			if ((source & ~EPG_IMPORT) != PRIVATE && !timemap.empty())
+			{
+				timeMap::iterator check = timemap.lower_bound(new_start);
+				if (check != timemap.begin())
+					--check; // the previous event may run into the new one
+				for (; check != timemap.end() && check->first < new_end; ++check)
+				{
+					if (check->second->type == PRIVATE && check->first + check->second->getDuration() > new_start)
+						break;
+				}
+				if (check != timemap.end() && check->first < new_end)
+				{
+					delete new_evt;
+					goto next;
+				}
+			}
 
 			// Remove existing event if the id matches
 			eventMap::iterator ev_it = eventmap.find(event_id);
@@ -1903,7 +1926,10 @@ void eEPGCache::submitEventData(const std::vector<int>& sids, const std::vector<
 
 	eit_event_t *evt_struct = (eit_event_t*) (data + EIT_SIZE);
 
-	uint16_t eventId = (event_id == 0) ? start & 0xFFFF : event_id;
+	// Generated IDs count in minutes, so they only repeat after 45.5 days - longer than the
+	// EPG history (7 days) plus the future limit (28 days). Counting seconds repeated after
+	// 18 hours, making minute-aligned events 11.4 days apart replace each other.
+	uint16_t eventId = (event_id == 0) ? (start / 60) & 0xFFFF : event_id;
 	evt_struct->setEventId(eventId);
 
 	//6 bytes start time, 3 bytes duration
