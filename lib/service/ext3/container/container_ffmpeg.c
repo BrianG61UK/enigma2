@@ -750,6 +750,23 @@ static void ffmpeg_log_callback(void *avcl, int level, const char *fmt, va_list 
     char line[1024];
     int line_start;
     int show = AV_DEBUG_LEVEL > 0 && level <= av_log_get_level();
+    static int dashTrace = -1;
+
+    /* /tmp/ffplayer_dash_trace: which segments the DASH demuxer asks for and when it goes on to the next Period */
+    if (dashTrace < 0)
+        dashTrace = access("/tmp/ffplayer_dash_trace", F_OK) == 0;
+    if (dashTrace && level <= AV_LOG_VERBOSE &&
+        (strstr(fmt, "fragment:") || strstr(fmt, "next period") || strstr(fmt, "DASH request")))
+    {
+        char text[512];
+        va_list copy;
+
+        va_copy(copy, vl);
+        vsnprintf(text, sizeof(text), fmt, copy);
+        va_end(copy);
+        text[strcspn(text, "?\n")] = '\0'; /* no query: it can hold a token */
+        ffmpeg_err("dash trace: %p %s\n", avcl, text);
+    }
 
     if (!show && level > AV_LOG_INFO)
         return;
@@ -1066,6 +1083,16 @@ static int is_hls_input(const AVFormatContext *av)
     return av->iformat &&
         (av_match_name("hls", av->iformat->name) ||
          av_match_name("applehttp", av->iformat->name));
+}
+
+/* An audio description or a track for the impaired, by its flags or, HLS, by
+ * the NAME of the rendition: not one to start with. */
+static int is_description_track(const AVStream *stream)
+{
+    AVDictionaryEntry *name = av_dict_get(stream->metadata, "comment", NULL, 0);
+
+    return (stream->disposition & (AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_VISUAL_IMPAIRED)) ||
+           (name && (av_stristr(name->value, "descripti") || av_stristr(name->value, "impaired")));
 }
 
 /* Title of a track for display, NULL if it has none. The HLS demuxer exports
@@ -1421,6 +1448,32 @@ static int stream_track_id(const AVFormatContext *av, const AVStream *stream)
     return stream->id;
 }
 
+static unsigned int g_startStreams; /* of the first input, when playing began */
+
+/* HLS: a part of a playlist with other PIDs (an ad) comes as new streams, the
+ * programme after it as the old ones again. A track whose playlist (the stream
+ * id) had one stream of its type at the start goes with the packets. */
+static void follow_playlist_stream(Track_t *track, AVStream *stream)
+{
+    AVFormatContext *av = avContextTab[0];
+    AVStream *current = track ? (AVStream *)track->stream : NULL;
+    unsigned int i, count = 0;
+
+    if (!current || current == stream || track->AVIdx != 0 || !is_hls_input(av) ||
+        stream->id != current->id ||
+        get_codecpar(stream)->codec_type != get_codecpar(current)->codec_type ||
+        get_codecpar(stream)->codec_id != get_codecpar(current)->codec_id)
+        return;
+    for (i = 0; i < g_startStreams && i < av->nb_streams; i++)
+        if (av->streams[i]->id == stream->id &&
+            get_codecpar(av->streams[i])->codec_type == get_codecpar(stream)->codec_type)
+            count++;
+    if (count != 1)
+        return;
+    ffmpeg_printf(1, "track %d goes on in stream %d\n", track->Id, stream->index);
+    track->stream = stream;
+}
+
 /* A stream whose codec is not known yet (codec_id NONE, e.g. a private
  * MPEG-TS stream_type 0x80-0xFF) is left open by container_ffmpeg_update_tracks():
  * the MPEG-TS demuxer skips a discarded stream before it asks for probing
@@ -1440,6 +1493,238 @@ static int unprobed_stream_ended(AVStream *stream)
     stream->discard = AVDISCARD_ALL;
     ffmpeg_printf(10, "stream %d: codec not found by probing, discarded\n", stream->index);
     return 1;
+}
+
+/*
+ * Audio track switch of a live stream. The demuxer is seconds ahead of the
+ * picture and nothing can be seeked: a track taken at the read position is
+ * silent until the picture has got there. So the last packets of every audio
+ * track are kept, and after a switch those of the new track are played again
+ * from the position on screen, before anything else is read.
+ *
+ * Written by the play thread under the read lock, the switch takes the write
+ * lock.
+ */
+#define AUDIO_BACKLOG_PACKETS 8192
+
+typedef struct
+{
+    AVPacket *packet;
+    int64_t pts; /* as written to the decoder */
+} AudioBacklog_t;
+
+static AudioBacklog_t audioBacklog[AUDIO_BACKLOG_PACKETS];
+static uint32_t audioBacklogHead;    /* packets stored in all */
+static uint32_t audioBacklogNext;    /* replay: the next one to look at */
+static uint32_t audioBacklogEnd;     /* replay: up to here, none when equal */
+static int audioBacklogStream = -1;  /* replay: the stream of the new track */
+/* The position last read while playing, for a switch at which the decoder
+ * gives none (a PTS of 0, as right after the flush of the switch before). */
+#define AUDIO_POSITION_SAMPLE_US 500000
+#define AUDIO_POSITION_MAX_AGE_US (10 * 1000000LL)
+static unsigned long long int audioPosition;
+static int64_t audioPositionUs;      /* when it was read */
+static int64_t audioPositionAskedUs;
+/* Now and then the decoder takes the whole replay at once instead of playing it
+ * (gbquad4kpro, AAC): its clock is then seconds ahead of the picture and what
+ * follows is silent until the picture gets there. For a while after a switch
+ * the two clocks are compared, and the track is played again if so. */
+#define AUDIO_CHECK_US (10 * 1000000LL)
+#define AUDIO_CHECK_AHEAD (3 * 90000)
+#define AUDIO_CHECK_CONFIRM_US 500000
+static int64_t audioCheckUntilUs;    /* 0: nothing to watch */
+static int64_t audioCheckAheadUs;    /* since when it is ahead, 0: it is not */
+static int audioCheckTries;
+extern int g_audioSwitchRestart __attribute__((weak)); /* linuxdvb_mipsel.c */
+
+static void audio_backlog_clear(void)
+{
+    uint32_t i;
+    for (i = 0; i < AUDIO_BACKLOG_PACKETS; i++)
+        av_packet_free(&audioBacklog[i].packet);
+    audioBacklogHead = audioBacklogNext = audioBacklogEnd = 0;
+    audioPosition = 0;
+    audioCheckUntilUs = 0;
+}
+
+static void audio_position_sample(Context_t *context)
+{
+    const int64_t now = av_gettime_relative();
+    unsigned long long int position = 0;
+    if (context->playback->isPaused)
+    {
+        /* the estimate would run on: none after a pause */
+        audioPosition = 0;
+        return;
+    }
+    if (now - audioPositionAskedUs < AUDIO_POSITION_SAMPLE_US)
+        return;
+    audioPositionAskedUs = now;
+    if (context->output->Command(context, OUTPUT_PTS, &position) >= 0 && position)
+    {
+        audioPosition = position;
+        audioPositionUs = now;
+    }
+}
+
+/* the position now going by the last one read, 0: none */
+static unsigned long long int audio_position_estimate(void)
+{
+    const int64_t age = av_gettime_relative() - audioPositionUs;
+    if (!audioPosition || age < 0 || age > AUDIO_POSITION_MAX_AGE_US)
+        return 0;
+    return (audioPosition + age * 9 / 100) & (PTS_CLOCK_WRAP - 1);
+}
+
+static int32_t drm_audio_stream_dropped(const AVStream *st); /* drm_key_ffmpeg.c */
+
+static int audio_backlog_usable(const Context_t *context)
+{
+    const AVFormatContext *av = avContextTab[0];
+    if (!av || !av->iformat || avContextTab[1] || context->playback->isDash)
+        return 0;
+    const char *name = av->iformat->name;
+    const int ts = !strcmp(name, "mpegts") || is_hls_input(av);
+    /* live */
+    if (av->duration <= 0)
+        return !use_custom_io[0] && ts;
+    /* files and VOD: also Matroska and MP4, which carry all their tracks */
+    return ts || !strncmp(name, "matroska", 8) || !strncmp(name, "mov,", 4);
+}
+
+/* The demuxer is to give the packets of the other audio tracks too. HLS: only
+ * those in the segments of the selected one (the stream id is the playlist),
+ * a rendition of its own would have to be downloaded for this. */
+static void audio_backlog_keep_streams(const Track_t *selected)
+{
+    AVFormatContext *av = avContextTab[0];
+    const AVStream *current = selected ? (const AVStream *)selected->stream : NULL;
+    unsigned int i;
+    if (!current)
+        return;
+    for (i = 0; i < av->nb_streams; i++)
+    {
+        AVStream *st = av->streams[i];
+        if (st->discard == AVDISCARD_ALL &&
+            get_codecpar(st)->codec_type == AVMEDIA_TYPE_AUDIO &&
+            get_codecpar(st)->codec_id != AV_CODEC_ID_NONE &&
+            (!is_hls_input(av) || st->id == current->id) &&
+            !drm_audio_stream_dropped(st))
+            st->discard = AVDISCARD_DEFAULT;
+    }
+}
+
+static void audio_backlog_store(const AVPacket *packet, const AVStream *stream)
+{
+    AudioBacklog_t *entry = &audioBacklog[audioBacklogHead % AUDIO_BACKLOG_PACKETS];
+    int64_t pts = INVALID_PTS_VALUE;
+    if (packet->pts != AV_NOPTS_VALUE && stream->time_base.den > 0 && stream->time_base.num > 0)
+    {
+        /* reads the clock only, it does not move it */
+        pts = pts_clock_map(&ptsClock, 1, av_rescale_q(packet->pts, stream->time_base, (AVRational){1, 90000}));
+        pts = pts < 0 ? INVALID_PTS_VALUE : pts & (PTS_CLOCK_WRAP - 1);
+    }
+    av_packet_free(&entry->packet);
+    entry->packet = av_packet_clone(packet);
+    entry->pts = pts;
+    audioBacklogHead++;
+}
+
+/* the packets of stream_index from the position on are to be played again */
+static void audio_backlog_replay(int stream_index, int64_t position)
+{
+    uint32_t i = audioBacklogHead > AUDIO_BACKLOG_PACKETS ? audioBacklogHead - AUDIO_BACKLOG_PACKETS : 0;
+    audioBacklogNext = audioBacklogEnd = audioBacklogHead;
+    audioBacklogStream = stream_index;
+    for (; i != audioBacklogHead; i++)
+    {
+        const AudioBacklog_t *entry = &audioBacklog[i % AUDIO_BACKLOG_PACKETS];
+        if (entry->packet && entry->packet->stream_index == stream_index &&
+            entry->pts != INVALID_PTS_VALUE && pts_clock_difference(entry->pts, position) >= 0)
+        {
+            audioBacklogNext = i;
+            break;
+        }
+    }
+}
+
+/* 1: the packets of stream_index reach back to the position */
+static int audio_backlog_covers(int stream_index, int64_t position)
+{
+    uint32_t i = audioBacklogHead > AUDIO_BACKLOG_PACKETS ? audioBacklogHead - AUDIO_BACKLOG_PACKETS : 0;
+    int first = 1;
+    for (; i != audioBacklogHead; i++)
+    {
+        const AudioBacklog_t *entry = &audioBacklog[i % AUDIO_BACKLOG_PACKETS];
+        if (!entry->packet || entry->packet->stream_index != stream_index ||
+            entry->pts == INVALID_PTS_VALUE)
+            continue;
+        const int64_t after = pts_clock_difference(entry->pts, position);
+        /* half a second may be missing at the start */
+        if (first && after > 45000)
+            return 0;
+        first = 0;
+        if (after >= 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 1: packet is the next one to play again */
+static int audio_backlog_read(AVPacket *packet, int64_t *pts)
+{
+    while (audioBacklogNext != audioBacklogEnd)
+    {
+        const AudioBacklog_t *entry = &audioBacklog[audioBacklogNext++ % AUDIO_BACKLOG_PACKETS];
+        if (entry->packet && entry->packet->stream_index == audioBacklogStream)
+        {
+            AVPacket *copy = av_packet_clone(entry->packet);
+            if (!copy)
+                continue;
+            av_packet_move_ref(packet, copy);
+            av_packet_free(&copy);
+            *pts = entry->pts;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* play thread, with no replay running */
+static void audio_switch_check(Context_t *context)
+{
+    const int64_t now = av_gettime_relative();
+    int64_t video, audio;
+
+    if (!audioCheckUntilUs || context->playback->isPaused)
+        return;
+    if (now > audioCheckUntilUs)
+    {
+        audioCheckUntilUs = 0;
+        return;
+    }
+    video = LeadClock(0);
+    audio = LeadClock(1);
+    if (video <= 0 || audio <= 0 || pts_clock_difference(audio, video) < AUDIO_CHECK_AHEAD)
+    {
+        audioCheckAheadUs = 0;
+        return;
+    }
+    if (!audioCheckAheadUs)
+        audioCheckAheadUs = now;
+    if (now - audioCheckAheadUs < AUDIO_CHECK_CONFIRM_US)
+        return;
+    audioCheckAheadUs = 0;
+    audioCheckUntilUs = ++audioCheckTries < 2 ? now + AUDIO_CHECK_US : 0;
+    ffmpeg_err("audio switch: the audio clock is %"PRId64" ms ahead of the picture, replaying again%s\n",
+        pts_clock_difference(audio, video) / 90, audioCheckTries > 1 ? " with a decoder restart" : "");
+    /* the second time the flush has not been enough */
+    if (&g_audioSwitchRestart)
+        g_audioSwitchRestart = audioCheckTries > 1;
+    context->output->audio->Command(context, OUTPUT_SWITCH, (void *)"audio");
+    if (&g_audioSwitchRestart)
+        g_audioSwitchRestart = 0;
+    audio_backlog_replay(audioBacklogStream, video);
 }
 
 static void select_subtitle_stream(AVFormatContext *av, int id)
@@ -3094,6 +3379,24 @@ static int64_t doCalcPts(int64_t start_time, const AVRational time_base, int64_t
     return pts;
 }
 
+/* A hole or a step back in what goes to a decoder (an advert join): one line, with where the other stream is, to
+ * tell a source with missing data from a player that lost some. kind: 0 video (by DTS), 1 audio */
+#define TS_GAP_90K (90000 * 3 / 10)
+static void log_timestamp_gap(int kind, int64_t ts)
+{
+    static int64_t last[2] = { INVALID_PTS_VALUE, INVALID_PTS_VALUE };
+    int64_t step;
+
+    if (ts == INVALID_PTS_VALUE || ts < 0)
+        return;
+    step = last[kind] == INVALID_PTS_VALUE ? 0 : pts_clock_difference(ts, last[kind]);
+    if (step > TS_GAP_90K || step < -TS_GAP_90K)
+        ffmpeg_err("timestamp gap: %s %"PRId64" -> %"PRId64" ms (%+"PRId64" ms), %s at %"PRId64" ms\n",
+                   kind ? "audio" : "video", last[kind] / 90, ts / 90, step / 90,
+                   kind ? "video" : "audio", last[!kind] == INVALID_PTS_VALUE ? -1 : last[!kind] / 90);
+    last[kind] = ts;
+}
+
 static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts)
 {
     (void)avContextIdx;
@@ -3232,16 +3535,74 @@ static int32_t aac_get_frame_samples(const AVPacket *packet, AVStream *stream, i
     return 0;
 }
 
+/* Dolby Digital (Plus) is passed through as it is, and an advert is encoded on its own: at a join the timestamps
+ * leave a gap or an overlap of some ms. A decoder to PCM hides that, a passthrough output can mute over it. So its
+ * frames get continuous timestamps too, moved back to the ones of the stream by DD_SLEW_90K a frame; only further
+ * off than DD_RESYNC_90K they are taken over at once. /tmp/ffplayer_no_dd_smooth turns it off, to compare. */
+#define DD_RESYNC_90K (90 * 150)
+#define DD_SLEW_90K   45
+
+/* the samples of the (first independent) syncframe, 0: no Dolby Digital header. A line when the format changes. */
+static int32_t dd_frame_samples(const AVPacket *packet, int32_t *sampleRate)
+{
+    static const int32_t rates[3] = { 48000, 44100, 32000 };
+    static uint32_t lastFormat;
+    const uint8_t *d = packet->data;
+    uint32_t bsid, fscod, blocks = 6, acmod, lfe, format;
+
+    if (!d || packet->size < 7 || d[0] != 0x0B || d[1] != 0x77)
+        return 0;
+    bsid = d[5] >> 3;
+    fscod = d[4] >> 6;
+    if (fscod > 2)
+        return 0;
+    if (bsid > 10) /* E-AC-3 */
+    {
+        static const uint32_t numblks[4] = { 1, 2, 3, 6 };
+        blocks = numblks[(d[4] >> 4) & 3];
+        acmod = (d[4] >> 1) & 7;
+        lfe = d[4] & 1;
+    }
+    else
+    {
+        acmod = d[6] >> 5;
+        lfe = 0; /* its place depends on acmod, not needed here */
+    }
+    *sampleRate = rates[fscod];
+    format = 1u << 31 | bsid << 16 | fscod << 14 | blocks << 8 | acmod << 1 | lfe;
+    if (format != lastFormat)
+    {
+        lastFormat = format;
+        ffmpeg_err("Dolby Digital format: bsid %u, %d Hz, %u blocks, acmod %u, lfe %u, packet %d bytes\n",
+                   bsid, *sampleRate, blocks, acmod, lfe, packet->size);
+    }
+    return (int32_t)blocks * 256;
+}
+
 static int64_t aac_pts_dejitter(AacPtsDejitter_t *s, const AVPacket *packet, AVStream *stream, int32_t trackId, uint32_t avIdx, int64_t pts)
 {
     int32_t sampleRate = 0;
     int32_t frameSamples = 0;
+    int dd = get_codecpar(stream)->codec_id == AV_CODEC_ID_AC3 || get_codecpar(stream)->codec_id == AV_CODEC_ID_EAC3;
+    static int ddOff; /* a join is logged once */
 
-    if (pts == INVALID_PTS_VALUE || 0 == aac_pts_dejitter_ms ||
-        (frameSamples = aac_get_frame_samples(packet, stream, &sampleRate)) <= 0)
+    if (pts == INVALID_PTS_VALUE || (dd ? 0 == access("/tmp/ffplayer_no_dd_smooth", F_OK) : 0 == aac_pts_dejitter_ms) ||
+        (frameSamples = dd ? dd_frame_samples(packet, &sampleRate)
+                           : aac_get_frame_samples(packet, stream, &sampleRate)) <= 0)
     {
         aac_pts_dejitter_reset(s);
         return pts;
+    }
+
+    /* a packet of several syncframes: the header of the first one does not give its length, left as it is */
+    if (dd && packet->duration > 0)
+    {
+        int64_t samples = av_rescale_q(packet->duration, stream->time_base, (AVRational){1, sampleRate});
+        if (FFABS(samples - frameSamples) * 10 > frameSamples)
+        {
+            aac_pts_dejitter_reset(s);
+            return pts;
+        }
     }
 
     if (s->anchorPts != INVALID_PTS_VALUE && s->sampleRate == sampleRate &&
@@ -3251,8 +3612,22 @@ static int64_t aac_pts_dejitter(AacPtsDejitter_t *s, const AVPacket *packet, AVS
         /* difference with 33-bit PTS wrap-around handling */
         int64_t diff = ((pts - expected + 0x100000000LL) & 0x1FFFFFFFFLL) - 0x100000000LL;
 
-        if (FFABS(diff) <= (int64_t)aac_pts_dejitter_ms * 90)
+        if (dd && FFABS(diff) > 90 * 5 && !ddOff)
         {
+            ffmpeg_err("Dolby Digital join: the timestamps are %"PRId64" ms off\n", diff / 90);
+            ddOff = 1;
+        }
+        else if (dd && FFABS(diff) <= 90)
+            ddOff = 0;
+
+        if (FFABS(diff) <= (dd ? DD_RESYNC_90K : (int64_t)aac_pts_dejitter_ms * 90))
+        {
+            if (dd && diff)
+            {
+                int64_t slew = diff > DD_SLEW_90K ? DD_SLEW_90K : diff < -DD_SLEW_90K ? -DD_SLEW_90K : diff;
+                s->anchorPts = (s->anchorPts + slew) & 0x1FFFFFFFFLL;
+                expected = (expected + slew) & 0x1FFFFFFFFLL;
+            }
             ffmpeg_printf(200, "AAC PTS %"PRId64" -> %"PRId64" (diff %"PRId64")\n", pts, expected, diff);
             s->samples += frameSamples;
             return expected;
@@ -4509,6 +4884,7 @@ static void FFMPEGThread(Context_t *context)
     fake_range_reset(&fakeRange);
     ptsClock.preserve_timeline = context->playback->isDash;
     pts_clock_reset(&ptsClock, 0);
+    g_startStreams = avContextTab[0] ? avContextTab[0]->nb_streams : 0;
     if (avContextTab[0] && (use_custom_io[0] || avContextTab[0]->duration > 0) &&
         avContextTab[0]->start_time != AV_NOPTS_VALUE)
     {
@@ -4565,6 +4941,10 @@ static void FFMPEGThread(Context_t *context)
      */
     int64_t lastVideoDts = -1;
     int64_t lastAudioDts = -1;
+
+    /* the packet in hand comes from the audio backlog, with this pts */
+    int replayed = 0, replaying = 0;
+    int64_t replayPts = INVALID_PTS_VALUE;
 
     int64_t multiContextLastPts[IPTV_AV_CONTEXT_MAX_NUM] = {INVALID_PTS_VALUE, INVALID_PTS_VALUE};
     /* the second input (-x) has ended: the playback goes on with the first */
@@ -4900,6 +5280,8 @@ static void FFMPEGThread(Context_t *context)
             do_seek_target_seconds = false;
             do_seek_target_bytes = false;
             seek_after = false;
+            /* of the old position */
+            audio_backlog_clear();
             if (OutputPacingLeadMs() > 0)
                 OutputPacingReset();
 
@@ -5120,12 +5502,37 @@ static void FFMPEGThread(Context_t *context)
         {
             readStallStartMs = read_stall_now_ms();
             readStallActiveMs = readStallLimitMs[cAVIdx];
-            diag_read_begin(cAVIdx);
-            ffmpegStatus = cAVIdx == 0 && livePreroll.state != LIVE_PREROLL_OFF ?
-                live_preroll_read(&livePreroll, avContextTab[0], &packet,
-                                  av_gettime_relative() / 1000, av_read_frame) :
-                av_read_frame(avContextTab[cAVIdx], &packet);
-            diag_read_end();
+            const int backlogUsable = cAVIdx == 0 && audio_backlog_usable(context);
+            if (backlogUsable && context->playback->isAudio)
+            {
+                Track_t *selected = NULL;
+                context->manager->audio->Command(context, MANAGER_GET_TRACK, &selected);
+                audio_backlog_keep_streams(selected);
+            }
+            if (backlogUsable)
+                audio_position_sample(context);
+            if (backlogUsable && !replaying)
+                audio_switch_check(context);
+            replayed = backlogUsable && audio_backlog_read(&packet, &replayPts);
+            if (replayed && !replaying)
+            {
+                /* the track starts further back than the other one ended */
+                lastAudioDts = -1;
+                aac_pts_dejitter_reset(&aacPtsDejitter);
+                restart_audio_resampling = 1;
+            }
+            replaying = replayed;
+            if (replayed)
+                ffmpegStatus = 0;
+            else
+            {
+                diag_read_begin(cAVIdx);
+                ffmpegStatus = cAVIdx == 0 && livePreroll.state != LIVE_PREROLL_OFF ?
+                    live_preroll_read(&livePreroll, avContextTab[0], &packet,
+                                      av_gettime_relative() / 1000, av_read_frame) :
+                    av_read_frame(avContextTab[cAVIdx], &packet);
+                diag_read_end();
+            }
             if (ffmpegStatus == LIVE_PREROLL_PENDING)
             {
                 /* held for the start buffer: the next one */
@@ -5141,7 +5548,7 @@ static void FFMPEGThread(Context_t *context)
             readStallActiveMs = 0;
         }
 
-        if (!isWaitingForFinish && ffmpegStatus == 0 &&
+        if (!isWaitingForFinish && ffmpegStatus == 0 && !replayed &&
             drm_key_check_packet(context, cAVIdx, &packet))
         {
             /* still encrypted: its stream has no key and is dropped */
@@ -5186,6 +5593,9 @@ static void FFMPEGThread(Context_t *context)
             ffmpeg_printf(200, "Ctx %d PTS: %"PRId64" PTS[1] %"PRId64"\n", cAVIdx, multiContextLastPts[cAVIdx], multiContextLastPts[1]);
 
             reset_finish_timeout();
+            if (!replayed && cAVIdx == 0 && audio_backlog_usable(context) &&
+                get_codecpar(avContextTab[0]->streams[packet.stream_index])->codec_type == AVMEDIA_TYPE_AUDIO)
+                audio_backlog_store(&packet, avContextTab[0]->streams[packet.stream_index]);
             if(avContextTab[cAVIdx]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
             {
                 if (context->manager->video->Command(context, MANAGER_GET_TRACK, &videoTrack) < 0)
@@ -5202,6 +5612,12 @@ static void FFMPEGThread(Context_t *context)
                 {
                     ffmpeg_err("error getting subtitle track\n");
                 }
+
+                if (cAVIdx == 0)
+                {
+                    follow_playlist_stream(videoTrack, avContextTab[0]->streams[packet.stream_index]);
+                    follow_playlist_stream(audioTrack, avContextTab[0]->streams[packet.stream_index]);
+                }
             }
             else
             {
@@ -5211,7 +5627,7 @@ static void FFMPEGThread(Context_t *context)
             ffmpeg_printf(200, "packet.size %d - index %d\n", packet.size, pid);
 
             /* a server that sends data before the range of a seek: see fake_range_packet() */
-            if (cAVIdx == 0 && avContextTab[0]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
+            if (!replayed && cAVIdx == 0 && avContextTab[0]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
             {
                 AVStream *st = avContextTab[0]->streams[packet.stream_index];
                 int64_t ts = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
@@ -5319,6 +5735,7 @@ static void FFMPEGThread(Context_t *context)
                     int first_packet = currentVideoPts == -1;
                     currentVideoPts = videoTrack->pts = pts = calcPts(cAVIdx, stream, packet.pts);
                     videoTrack->dts = dts = calcDts(cAVIdx, stream, packet.dts);
+                    log_timestamp_gap(0, dts != INVALID_PTS_VALUE ? dts : pts);
                     if (first_packet && stream)
                         ffmpeg_printf(10, "first video: raw_pts=%"PRId64" tb=%d/%d pts90=%"PRId64" dts90=%"PRId64"\n",
                                       packet.pts, stream->time_base.num,
@@ -5540,9 +5957,12 @@ static void FFMPEGThread(Context_t *context)
                 int64_t mapped_pts;
                 int first_packet = currentAudioPts == -1;
                 bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], packet.size);
-                currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, stream, packet.pts);
+                /* the clock must not see a replayed packet as a jump back */
+                currentAudioPts = audioTrack->pts = pts = replayed ? replayPts : calcPts(cAVIdx, stream, packet.pts);
                 mapped_pts = pts;
                 dts = calcDts(cAVIdx, stream, packet.dts);
+                if (!replayed)
+                    log_timestamp_gap(1, pts);
                 if (first_packet && stream)
                     ffmpeg_printf(10, "first audio: raw_pts=%"PRId64" tb=%d/%d pts90=%"PRId64" dts90=%"PRId64"\n",
                                   packet.pts, stream->time_base.num,
@@ -5613,7 +6033,9 @@ static void FFMPEGThread(Context_t *context)
                 if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 &&
                     (get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC ||
                      get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC_LATM ||
-                     get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_DTS))
+                     get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_DTS ||
+                     get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AC3 ||
+                     get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_EAC3))
                 {
                     pts = aac_pts_dejitter(&aacPtsDejitter, &packet, audioTrack->stream, audioTrack->Id, cAVIdx, pts);
                 }
@@ -6336,6 +6758,8 @@ static void FFMPEGThread(Context_t *context)
         wrapped_packet_unref(&packet);
         releaseMutex(__FILE__, __FUNCTION__,__LINE__);
     } /* while */
+
+    audio_backlog_clear();
 
     if (swr)
     {
@@ -8460,14 +8884,18 @@ static int32_t update_tracks(Context_t *context, char *filename, int32_t initial
                 if (Tracks[i].pending || Tracks[i].Id < 0)
                     continue;
 
-                if (selTrackIdx == -1)
+                if (selTrackIdx == -1 ||
+                    (is_hls_input(avContextTab[Tracks[i].AVIdx]) &&
+                     is_description_track((AVStream *)Tracks[selTrackIdx].stream) &&
+                     !is_description_track((AVStream *)Tracks[i].stream)))
                     selTrackIdx = i;
 
                 /* The HLS demuxer adds the streams of renditions with a URI
                  * before those of the variant, so a DEFAULT=YES rendition
                  * muxed into the variant is never the first track. */
                 if (!currAudioTrack && is_hls_input(avContextTab[Tracks[i].AVIdx]) &&
-                    (((AVStream *)Tracks[i].stream)->disposition & AV_DISPOSITION_DEFAULT))
+                    (((AVStream *)Tracks[i].stream)->disposition & AV_DISPOSITION_DEFAULT) &&
+                    !is_description_track((AVStream *)Tracks[i].stream))
                 {
                     selTrackIdx = i;
                     break;
@@ -8967,6 +9395,37 @@ static int32_t container_ffmpeg_get_length(Context_t *context, int64_t *length)
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
+/* 1: a file or VOD stream can switch to the track without a seek */
+static int audio_switch_by_replay(Context_t *context, int32_t id)
+{
+    unsigned long long int position = 0;
+    int covered = 0;
+    /* with the read at its end nothing would take the backlog */
+    if (!context->manager->audio || !audio_backlog_usable(context) ||
+        container_ffmpeg_read_at_end() ||
+        access("/tmp/ffplayer_no_audio_replay", F_OK) == 0)
+        return 0;
+    if (context->output->Command(context, OUTPUT_PTS, &position) < 0)
+        position = 0;
+    getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+    if (!position)
+        position = audio_position_estimate();
+    if (position)
+    {
+        Track_t *Tracks = NULL;
+        int32_t TrackCount = 0, i;
+        context->manager->audio->Command(context, MANAGER_REF_LIST, &Tracks);
+        context->manager->audio->Command(context, MANAGER_REF_LIST_SIZE, &TrackCount);
+        for (i = 0; Tracks && i < TrackCount; ++i)
+        {
+            if (Tracks[i].Id == id && Tracks[i].AVIdx == 0)
+                covered = audio_backlog_covers(((AVStream*)Tracks[i].stream)->index, (int64_t)position);
+        }
+    }
+    releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+    return covered;
+}
+
 static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg)
 {
     int64_t sec = 0;
@@ -9002,7 +9461,8 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg)
      * and without the seek the reset of the A/V buffers jumps there. */
     if ((!avContextTab[0] || use_custom_io[0] || avContextTab[0]->duration > 0) &&
         !context->playback->isPaused && !context->playback->isForwarding &&
-        !context->playback->BackWard && !context->playback->SlowMotion)
+        !context->playback->BackWard && !context->playback->SlowMotion &&
+        !audio_switch_by_replay(context, *arg))
     {
         ret = context->playback->Command(context, PLAYBACK_SEEK, &sec);
         /* DASH switched without a seek before: it still can */
@@ -9010,7 +9470,24 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg)
             return ret;
         seeked = ret == 0;
     }
+    /* asked before the output switch, which stops the audio decoder */
+    unsigned long long int position = 0;
+    int estimated = 0;
+    /* on the box: this file turns the replay off, to compare */
+    const int replayWanted = !seeked && !context->playback->isPaused && audio_backlog_usable(context) &&
+        !context->playback->isForwarding && !context->playback->BackWard &&
+        !context->playback->SlowMotion &&
+        access("/tmp/ffplayer_no_audio_replay", F_OK) != 0;
+    if (replayWanted && context->output->Command(context, OUTPUT_PTS, &position) < 0)
+        position = 0;
     getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+    if (replayWanted && !position)
+    {
+        position = audio_position_estimate();
+        estimated = position != 0;
+    }
+    /* diagnostics: what the switch has to replay from */
+    audioBacklogNext = audioBacklogEnd = audioBacklogHead;
     if (context->manager->audio)
     {
         Track_t *Tracks = NULL;
@@ -9026,10 +9503,39 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg)
                 // do not discard any stream from second context
                 if (Tracks[i].AVIdx == 0) {
                     ((AVStream*)Tracks[i].stream)->discard = Tracks[i].Id == *arg ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+                    if (position && Tracks[i].Id == *arg)
+                        audio_backlog_replay(((AVStream*)Tracks[i].stream)->index, (int64_t)position);
                 }
             }
         }
     }
+    {
+        uint32_t i = audioBacklogHead > AUDIO_BACKLOG_PACKETS ? audioBacklogHead - AUDIO_BACKLOG_PACKETS : 0;
+        uint32_t stored = 0;
+        int64_t first = INVALID_PTS_VALUE, last = INVALID_PTS_VALUE;
+        for (; position && i != audioBacklogHead; i++)
+        {
+            const AudioBacklog_t *entry = &audioBacklog[i % AUDIO_BACKLOG_PACKETS];
+            if (entry->packet && entry->packet->stream_index == audioBacklogStream &&
+                entry->pts != INVALID_PTS_VALUE)
+            {
+                if (first == INVALID_PTS_VALUE)
+                    first = entry->pts;
+                last = entry->pts;
+                stored++;
+            }
+        }
+        ffmpeg_err("audio switch: usable %d seeked %d duration %"PRId64" position %llu%s, stored %u (from %"PRId64" to %"PRId64" ms), replay %u\n",
+            audio_backlog_usable(context), seeked,
+            avContextTab[0] ? avContextTab[0]->duration : 0, position,
+            estimated ? " (estimated)" : "", stored,
+            stored ? pts_clock_difference(first, position) / 90 : 0,
+            stored ? pts_clock_difference(last, position) / 90 : 0,
+            audioBacklogEnd - audioBacklogNext);
+    }
+    audioCheckUntilUs = audioBacklogNext != audioBacklogEnd ? av_gettime_relative() + AUDIO_CHECK_US : 0;
+    audioCheckAheadUs = 0;
+    audioCheckTries = 0;
     /* the seek resets all of this and more */
     if (context->playback->isDash && !seeked)
         dashAudioResetPending = 1;
