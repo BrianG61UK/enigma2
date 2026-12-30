@@ -1,4 +1,7 @@
+from enigma import ext3TakeOverServiceMP3
+
 from Components.config import ConfigSelectionNumber, ConfigYesNo, ConfigSubsection, ConfigSelection, config
+from Components.SystemInfo import SystemInfo
 
 
 def InitRecordingConfig():
@@ -15,13 +18,22 @@ def InitRecordingConfig():
 		(("5001", "5002"), _("5001 + 5002")),
 		(("5002",), _("5002 only"))])
 	config.recording.iptv_single_connection = ConfigYesNo(default=False)
+	# 4097 services are played by the built in 5002 (ffmpeg) player
+	config.misc.ext3_4097 = ConfigYesNo(default=SystemInfo["FFPlayerFor4097Default"])
+
+	def ext3For4097Changed(configElement):
+		SystemInfo["FFPlayerFor4097"] = configElement.value and SystemInfo["Ext3Service"]
+		if SystemInfo["Ext3Service"]:
+			ext3TakeOverServiceMP3(configElement.value)
+
+	config.misc.ext3_4097.addNotifier(ext3For4097Changed, immediate_feedback=False)
 	# built in 5002 (ffmpeg) player, software decoding of audio formats the box cannot decode itself
 	config.misc.ext3_mp3_swdec = ConfigYesNo(default=False)
 	config.misc.ext3_wma_swdec = ConfigYesNo(default=False)
 	config.misc.ext3_lpcm_injection = ConfigYesNo(default=False)
 	config.misc.ext3_no_pcm_resampling = ConfigYesNo(default=False)
-	# HD audio the box can neither pass through nor decode: transcoded to Dolby Digital (+)
-	config.misc.ext3_heaac_aaclc = ConfigYesNo(default=False)
+	# HE-AAC to AAC-LC: Must be enabled otherwise HE-AAC audio will always be silent
+	config.misc.ext3_heaac_aaclc = ConfigYesNo(default=True)
 	# writes the timeline of the FFPlayer to /tmp/ffplayer.log
 	config.misc.ext3_debug = ConfigYesNo(default=False)
 	config.recording.margin_before = ConfigSelectionNumber(min=0, max=120, stepwidth=1, default=3, wraparound=True)
