@@ -68,6 +68,7 @@
 #include "misc.h"
 #include "hisi_ao.h"
 #include "bcm_ao.h"
+#include "hisi_avplay.h"
 #include "debug.h"
 #include "aac.h"
 #include "pcm.h"
@@ -1970,6 +1971,9 @@ static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extra
     ffmpeg_printf(10, "Codec ID: %d (%.8x)\n", codec_id, codec_id);
     if (video)
         return video;
+    /* the AVPLAY output takes decoded audio only */
+    if (AVMEDIA_TYPE_AUDIO == media_type && HisiAvPlayWanted())
+        return "A_IPCM";
     switch (codec_id)
     {
     case AV_CODEC_ID_MP2:
@@ -2060,7 +2064,13 @@ static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extra
     case AV_CODEC_ID_PCM_S32BE:
     case AV_CODEC_ID_PCM_U32LE:
     case AV_CODEC_ID_PCM_U32BE:
-        return pcm_resampling ? "A_IPCM" : "A_PCM";
+        /* HiSilicon set to downmix: always through the resampler, which
+         * makes stereo of at most 48 kHz */
+        return (pcm_resampling || (STB_HISILICON == GetSTBType() && HisiSetToDownmix())) ? "A_IPCM" : "A_PCM";
+    /* DVD and Blu-ray LPCM: decoded, and written as DVD LPCM */
+    case AV_CODEC_ID_PCM_DVD:
+    case AV_CODEC_ID_PCM_BLURAY:
+        return "A_LPCM";
     case AV_CODEC_ID_AMR_NB:
     case AV_CODEC_ID_AMR_WB:
         return amr_software_decode ? "A_IPCM" : "A_AMR";
@@ -4494,6 +4504,9 @@ static int AudioTranscoderSetupTrack(Track_t *track, uint32_t avIdx, AVStream *s
     AVCodecContext *c;
     const enum AVCodecID id = get_codecpar(stream)->codec_id;
 
+    if (HisiAvPlayWanted())
+        return 0;
+
     /* always logged: whether a DTS / TrueHD track is to be transcoded */
     if (id == AV_CODEC_ID_DTS || id == AV_CODEC_ID_TRUEHD || id == AV_CODEC_ID_MLP)
         ffmpeg_err("audio stream %d %s: transcode target %d (dts %d, truehd %d, pcm export %d, encoders 0x%x)\n",
@@ -6031,6 +6044,10 @@ static void FFMPEGThread(Context_t *context)
                     }
                 }
 
+                /* smooth fast forward: the picture alone */
+                if (context->playback->isForwarding)
+                    skipPacket = 1;
+
                 if (skipPacket)
                 {
                     wrapped_packet_unref(&packet);
@@ -6269,14 +6286,13 @@ static void FFMPEGThread(Context_t *context)
                                 out_sample_rate = *rate ? *rate : 44100;
                             }
 
-                            /* HiSilicon set to downmix: the multichannel and high
-                             * rate PCM of TrueHD/MLP does not play there. In any
+                            /* HiSilicon set to downmix: multichannel and high
+                             * rate PCM does not play there, of any codec. In any
                              * other setting the channels stay, the box may encode
                              * them again (Dolby Digital +) */
-                            const int32_t hisi_truehd = STB_HISILICON == GetSTBType() &&
-                                (AV_CODEC_ID_TRUEHD == c->codec_id || AV_CODEC_ID_MLP == c->codec_id) &&
+                            const int32_t hisi_downmix = STB_HISILICON == GetSTBType() &&
                                 HisiSetToDownmix();
-                            if (hisi_truehd)
+                            if (hisi_downmix && out_sample_rate > 48000)
                             {
                                 out_sample_rate = 48000;
                             }
@@ -6305,7 +6321,7 @@ static void FFMPEGThread(Context_t *context)
                             out_channel_layout = c->channel_layout;
 #endif
 
-                            uint8_t downmix = (stereo_software_decoder || hisi_truehd) && out_channels > 2 ? 1 : 0;
+                            uint8_t downmix = (stereo_software_decoder || hisi_downmix) && out_channels > 2 ? 1 : 0;
 #ifdef __sh__
                             // player2 won't play mono
                             if (out_channel_layout == AV_CH_LAYOUT_MONO)
@@ -8306,6 +8322,13 @@ static int32_t update_tracks(Context_t *context, char *filename, int32_t initial
 
             /* the HDMI output runs at 192 kHz for it: not for 44.1, 88.2 and 176.4 kHz */
             if (encoding != NULL && !strcmp(encoding, BCM_AO_TRUEHD) && get_codecpar(stream)->sample_rate % 48000)
+            {
+                encoding = "A_IPCM";
+            }
+
+            /* DVD LPCM knows no more than 96 kHz (Blu-ray has 192 kHz too) */
+            if (encoding != NULL && !strcmp(encoding, "A_LPCM") && get_codecpar(stream)->sample_rate != 48000 &&
+                get_codecpar(stream)->sample_rate != 96000)
             {
                 encoding = "A_IPCM";
             }

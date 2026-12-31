@@ -238,6 +238,13 @@ std::string extensionOf(const std::string &path)
 	return lower(p.substr(dot + 1));
 }
 
+/* a .ts file, "...x.ts?..." or "...x.ts&...": MPEG-TS has no ClearKey keys, those in its url are for the server, a proxy
+ * that decrypts (on this box under its LAN address too, or on another one) */
+bool isTsUrl(const std::string &url)
+{
+	return extensionOf(url.substr(0, url.find_first_of("?&#"))) == "ts";
+}
+
 std::string fileDirName(const std::string &p) { size_t s = p.rfind('/'); return s == std::string::npos ? "." : p.substr(0, s); }
 std::string fileBaseName(const std::string &p) { size_t s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
 
@@ -332,6 +339,74 @@ const char *playerOptionFor(const std::string &name)
 	return NULL;
 }
 
+/* a KID or key as 32 hex digits if it is one of these with "0x" or in the UUID form, else as it is */
+std::string plainKey(const std::string &in)
+{
+	std::string k = startsWith(in, "0x") || startsWith(in, "0X") ? in.substr(2) : in;
+	k.erase(std::remove(k.begin(), k.end(), '-'), k.end());
+	return isHex32(k) ? lower(k) : in;
+}
+
+/* The options of serviceapp after the "#" of a url, so that its bouquets play here too: "sapp_key=KID:KEY,..." (hex,
+ * UUID or base64), "sapp_5", "sapp_6", "sapp_7" (the keys without KID), "sapp_ffmpeg_option=name=value" and
+ * "sapp_audio_id" (index of the audio track to start with). Every "sapp_" name is for a player: true, also if this one
+ * has no such option, and it does not go to the server. */
+bool serviceappOption(const std::string &name, const std::string &raw, std::vector<std::string> &args)
+{
+	if (!startsWith(name, "sapp_"))
+		return false;
+	std::string value;
+	if (!percentDecode(raw, value) || value.empty())
+		return true;
+	if (name == "sapp_audio_id")
+	{
+		if (value.size() < 4 && value.find_first_not_of("0123456789") == std::string::npos)
+		{
+			args.push_back("-t");
+			args.push_back(value);
+		}
+	}
+	else if (name == "sapp_5" || name == "sapp_6" || name == "sapp_7")
+	{
+		args.push_back(std::string("-") + name[5]);
+		args.push_back(plainKey(value));
+	}
+	else if (name == "sapp_ffmpeg_option")
+	{
+		size_t eq = value.find('=');
+		if (eq != std::string::npos && eq > 0)
+		{
+			args.push_back("-f");
+			args.push_back(value);
+		}
+	}
+	else if (name == "sapp_key")
+	{
+		size_t i = 0;
+		while (i < value.size())
+		{
+			size_t e = std::min(value.find_first_of(",;", i), value.size());
+			std::string pair = value.substr(i, e - i);
+			i = e + 1;
+			size_t sep = pair.find(':');
+			if (sep == std::string::npos || sep == 0 || sep + 1 == pair.size())
+				continue;
+			args.push_back("--key");
+			args.push_back(plainKey(pair.substr(0, sep)) + ":" + plainKey(pair.substr(sep + 1)));
+		}
+	}
+	return true;
+}
+
+/* the value of an option of the player in args, NULL if it is not there */
+const std::string *playerArg(const std::vector<std::string> &args, const char *option)
+{
+	for (size_t i = 0; i + 1 < args.size(); i += 2)
+		if (args[i] == option)
+			return &args[i + 1];
+	return NULL;
+}
+
 /* takes the player parameters out of the url itself ("...mpd&cenc_decryption_key=..." or "?name=value&...") */
 void extractUrlPlayerOptions(std::string &url, std::vector<std::string> &extra)
 {
@@ -405,6 +480,23 @@ void extractUrlPlayerOptions(std::string &url, std::vector<std::string> &extra)
 	}
 }
 
+/* the end of the item at i after the "#" of a url: "&", or another "#" when a "name=" follows it ("#a=1#User-Agent=x",
+ * as servicemp3 has it; the "#" in "Referer=http://host/#/live" is part of the value) */
+size_t fragmentItemEnd(const std::string &s, size_t i)
+{
+	for (; (i = s.find_first_of("&#", i)) != std::string::npos; ++i)
+	{
+		if (s[i] == '&')
+			return i;
+		size_t e = i + 1;
+		while (e < s.size() && (isalnum((unsigned char)s[e]) || s[e] == '-' || s[e] == '_'))
+			++e;
+		if (e > i + 1 && e < s.size() && s[e] == '=')
+			return i;
+	}
+	return std::string::npos;
+}
+
 void parsePath(const std::string &path, std::string &url, std::string &useragent, std::string &headers, std::vector<std::string> *playerArgs = NULL)
 {
 	useragent = "Enigma2 Mediaplayer";
@@ -417,19 +509,19 @@ void parsePath(const std::string &path, std::string &url, std::string &useragent
 	if (pos == std::string::npos || !isHttp(p))
 	{
 		url = p;
-		if (playerArgs && isHttp(url) && !isLoopbackUrl(url))
+		if (playerArgs && isHttp(url) && !isLoopbackUrl(url) && !isTsUrl(url))
 			extractUrlPlayerOptions(url, *playerArgs);
 		return;
 	}
 	url = p.substr(0, pos);
 	const bool proxy = isLoopbackUrl(url); /* a local proxy: pass it everything untouched */
-	if (playerArgs && !proxy)
+	if (playerArgs && !proxy && !isTsUrl(url))
 		extractUrlPlayerOptions(url, *playerArgs);
 	std::string extra = p.substr(pos + 1);
 	size_t i = 0;
 	while (i < extra.size())
 	{
-		size_t amp = extra.find('&', i);
+		size_t amp = fragmentItemEnd(extra, i);
 		std::string item = extra.substr(i, amp == std::string::npos ? std::string::npos : amp - i);
 		i = amp == std::string::npos ? extra.size() : amp + 1;
 		size_t eq = item.find('=');
@@ -448,6 +540,9 @@ void parsePath(const std::string &path, std::string &url, std::string &useragent
 				playerArgs->push_back(value);
 			}
 		}
+		/* the start track is for the player with a local proxy too */
+		else if (playerArgs && (!proxy || name == "sapp_audio_id") && serviceappOption(name, value, *playerArgs))
+			;
 		else
 			headers += name + ": " + value + "\r\n"; /* the form ffmpeg and exteplayer3 take */
 	}
@@ -540,7 +635,7 @@ bool shareable(const std::string &path)
 	std::string url, ua, headers;
 	std::vector<std::string> playerArgs;
 	parsePath(path, url, ua, headers, &playerArgs);
-	if (!playerArgs.empty())
+	if (playerArgs.size() > (playerArg(playerArgs, "-t") ? 2 : 0))
 		return false; /* keys and representations are DASH */
 	/* HLS: a recording that started first hands on what it writes */
 	return extensionOf(url) != "mpd";
@@ -912,6 +1007,7 @@ struct PlayerThreadArgs
 eServiceExt3::eServiceExt3(const eServiceReference &ref)
 	: m_ref(ref), m_pump(eApp, 1, "ffplayer"), m_link(NULL), m_thread(NULL), m_state(new eExt3ThreadState()),
 	  m_started(false), m_playing(false), m_paused(false), m_stopped(false), m_eof_sent(false),
+	  m_wind(0), m_wind_jumps(false), m_trick_ok(false), m_avplay(false), m_slow(0),
 	  m_width(-1), m_height(-1), m_framerate(-1), m_progressive(-1), m_gamma(-1), m_osd_gamma_set(false), m_pip_decoder(-1), m_length_ms(0), m_pos_ms(0), m_pos_stamp_us(0), m_pos_valid(false), m_tick(0),
 	  m_audio_current_id(-1), m_audio_pending_id(-1), m_audio_pending_until_us(0), m_br_v_prev(-1), m_br_a_prev(-1), m_br_prev_us(0), m_br_video_kbps(-1), m_br_audio_kbps(-1), m_stored_audio(-1), m_audio_restored(false), m_subs_ready(false), m_sub_current(-1), m_sub_cached(-1), m_subtitle_widget(NULL), m_text_shown_start(-1),
 	  m_ac3_delay(0), m_pcm_delay(0), m_cuesheet_changed(false)
@@ -928,7 +1024,9 @@ eServiceExt3::eServiceExt3(const eServiceReference &ref)
 		for (std::vector<eIPTVDBItem>::iterator it = iptv.begin(); it != iptv.end(); ++it)
 			if (!it->s_ref.empty() && sref.find(it->s_ref) != std::string::npos)
 			{
-				m_stored_audio = it->ampeg_pid;
+				/* a track given with the url (sapp_audio_id) comes first, as in serviceapp */
+				if (!playerArg(m_player_args, "-t"))
+					m_stored_audio = it->ampeg_pid;
 				m_sub_cached = it->subtitle_pid;
 				eTrace(EXT3_TAG "remembered tracks of this service: audio %d, subtitle %d", m_stored_audio, m_sub_cached);
 				break;
@@ -939,6 +1037,8 @@ eServiceExt3::eServiceExt3(const eServiceReference &ref)
 	m_restart_timer = eTimer::create(eApp);
 	CONNECT(m_restart_timer->timeout, eServiceExt3::restartLive);
 	m_poll_timer = eTimer::create(eApp);
+	m_wind_timer = eTimer::create(eApp);
+	CONNECT(m_wind_timer->timeout, eServiceExt3::jump);
 	m_sub_timer = eTimer::create(eApp);
 	m_gfx_timer = eTimer::create(eApp);
 	m_gfx_hide_timer = eTimer::create(eApp);
@@ -1114,6 +1214,9 @@ void eServiceExt3::launch()
 		else if (eConfigManager::getConfigBoolValue(options[i].key, false))
 			args.push_back(options[i].flag);
 	}
+	/* HiSilicon only (the player ignores it on other boxes), picture in picture included */
+	if (eConfigManager::getConfigBoolValue("config.misc.ext3_hisi_avplay", false))
+		args.push_back("--hisi-avplay");
 	/* the DTS / DTS-HD and TrueHD transcoding of the audio menu (config.av.*_playback, as servicemp3 follows it): "ac3"
 	 * to Dolby Digital, "eac3" to Dolby Digital + (the player falls back to Dolby Digital when FFmpeg has no E-AC-3
 	 * encoder), unless the own options of the player are on for the same codec */
@@ -1414,6 +1517,7 @@ RESULT eServiceExt3::stop()
 		return 0;
 	m_stopped = true;
 	m_restart_timer->stop();
+	endWinding();
 	saveCuesheet();
 	/* the next service may be SDR: the OSD must not stay in HDR mode */
 	if (m_osd_gamma_set)
@@ -1477,6 +1581,10 @@ void eServiceExt3::gotMessage(const eExt3Msg &m)
 		eTrace(EXT3_TAG "the player ended (%d)", m.value);
 		m_playing = false;
 		m_poll_timer->stop();
+		endWinding();
+		m_trick_ok = false;
+		m_avplay = false;
+		m_slow = 0;
 		/* not for a stream that ended within a minute: it would go round and round */
 		if (!m_stopped && m_length_ms <= 0 && isHttp(m_url) && extensionOf(m_url) == "m3u8" &&
 			g_get_monotonic_time() - m_launch_us > 60 * G_USEC_PER_SEC)
@@ -1874,6 +1982,8 @@ void eServiceExt3::handleLine(const std::string &line)
 	}
 	else if (key == "J")
 	{
+		if (m_wind && m_wind_jumps)
+			return; /* the position is the one of the jumps */
 		m_pos_ms = v.getInt("ms");
 		m_pos_stamp_us = g_get_monotonic_time();
 		m_pos_valid = true;
@@ -1903,7 +2013,27 @@ void eServiceExt3::handleLine(const std::string &line)
 		std::string t = v.type == Json::tStr ? v.str : std::string();
 		if (t.compare(0, 8, "ffmpeg: ") == 0)
 			m_error_message = t.substr(8);
+		/* the output the player took */
+		if (t == "output: HisiAvPlay")
+			m_avplay = true;
+		else if (t.compare(0, 19, "AVPLAY did not open") == 0)
+			m_avplay = false;
 		eTrace(EXT3_TAG "%s", text.c_str());
+	}
+	else if (key == "EPLAYER3_EXTENDED")
+		m_trick_ok = v.getInt("trick") == 1; /* sent again with 0 when the input turns out not to be windable */
+	else if (key == "PLAYBACK_FASTFORWARD" || key == "PLAYBACK_FASTBACKWARD" || key == "PLAYBACK_TRICK_FAILED")
+	{
+		/* sts: the player refused to wind (MPEG-4 part 2, live, ...); TRICK_FAILED: it gave up */
+		if (m_wind && !m_wind_jumps && (key == "PLAYBACK_TRICK_FAILED" || v.getInt("sts")))
+			startJumps(m_wind);
+	}
+	else if (key == "PLAYBACK_TRICK_END")
+	{
+		/* the winding stands at the start or the end */
+		int dir = v.getInt("dir");
+		if (m_wind && !m_wind_jumps && (dir < 0) == (m_wind < 0))
+			emit(dir < 0 ? evSOF : evEOF);
 	}
 	else if (key == "PLAYBACK_PAUSE")
 	{
@@ -1920,7 +2050,9 @@ void eServiceExt3::handleLine(const std::string &line)
 	}
 	else if (key == "PLAYBACK_OPEN" || key == "OUTPUT_OPEN")
 		eTrace(EXT3_TAG "%s", text.c_str());
-	else if (key == "PLAYBACK_STOP" || key == "PLAYBACK_SEEK" || key == "PLAYBACK_SEEK_ABS" || key == "s_c" || key == "s_s" || key == "BR" ||
+	else if (key == "PLAYBACK_SEEK" || key == "PLAYBACK_SEEK_ABS")
+		eDebug(EXT3_TAG "%s", text.c_str());
+	else if (key == "PLAYBACK_STOP" || key == "s_c" || key == "s_s" || key == "BR" ||
 		key == "EXTENDED" || key == "c_l" || key == "a_m")
 	{
 	}
@@ -2088,10 +2220,16 @@ int eServiceExt3::positionMs()
 	if (!m_pos_valid)
 		return 0;
 	int ms = m_pos_ms;
-	if (m_playing && !m_paused)
+	/* not while the player winds: it reports the keyframe on screen, carried on by the speed the position
+	 * ran ahead (at 128x by up to two minutes) and fell back with the next report */
+	if (m_playing && !m_paused && !(m_wind && !m_wind_jumps))
 	{
 		gint64 d = (g_get_monotonic_time() - m_pos_stamp_us) / 1000;
-		ms += (int)std::min<gint64>(std::max<gint64>(d, 0), 1000);
+		d = std::min<gint64>(std::max<gint64>(d, 0), 1000);
+		if (m_slow > 1)
+			d /= m_slow;
+		ms += (int)d;
+		ms = std::max(0, m_length_ms > 0 ? std::min(ms, m_length_ms) : ms);
 	}
 	return ms;
 }
@@ -2116,18 +2254,30 @@ RESULT eServiceExt3::isCurrentlySeekable()
 {
 	/* also without a length (catchup, live), as eServiceMP3: without it the skins and plugins do not ask for the play
 	 * position. A seek in such a stream still fails in seekTo() / seekRelative() */
-	return m_playing ? 1 : 0;
+	/* 2: fast winding (InfoBarSeek) */
+	return m_playing ? (m_length_ms > 0 ? 3 : 1) : 0;
 }
 
 RESULT eServiceExt3::seekTo(pts_t to)
 {
 	if (!m_playing || m_length_ms <= 0)
 		return -1;
+	/* slow motion ends first: its resume seeks to the picture, the seek asked for comes after */
+	if (m_slow)
+		unpause();
 	int ms = (int)(to / 90);
+	/* negative: from the end (InfoBar does this when a winding reaches it) */
+	if (to < 0)
+		ms = std::max(0, m_length_ms + ms - 5000);
+	if (to < 0)
+		endWinding();
+	eDebug(EXT3_TAG "seek to %d s (at %d ms of %d ms)", ms / 1000, positionMs(), m_length_ms);
 	send("gc" + std::to_string(ms / 1000) + "\n");
 	m_pos_ms = ms;
 	m_pos_stamp_us = g_get_monotonic_time();
 	clearSubtitles();
+	if (m_wind)
+		startJumps(m_wind); /* the seek ends the winding of the player: it goes on from here by jumps */
 	return 0;
 }
 
@@ -2135,19 +2285,119 @@ RESULT eServiceExt3::seekRelative(int direction, pts_t to)
 {
 	if (!m_playing || m_length_ms <= 0)
 		return -1;
+	/* slow motion ends first: its resume seeks to the picture, the seek asked for comes after */
+	if (m_slow)
+		unpause();
 	int sec = (int)(direction * (to / 90000));
 	if (!sec)
 		return 0;
+	eDebug(EXT3_TAG "seek by %d s (at %d ms of %d ms)", sec, positionMs(), m_length_ms);
 	send("kc" + std::to_string(sec) + "\n");
 	m_pos_ms = std::max(0, positionMs() + sec * 1000);
 	m_pos_stamp_us = g_get_monotonic_time();
 	clearSubtitles();
+	if (m_wind)
+		startJumps(m_wind);
 	return 0;
 }
 
 RESULT eServiceExt3::setTrickmode(int trick) { return -1; }
-RESULT eServiceExt3::setSlowMotion(int ratio) { return -1; }
-RESULT eServiceExt3::setFastForward(int ratio) { return (ratio == 0 || ratio == 1) ? unpause() : -1; }
+
+/* the DVB output has none: only with the HiSilicon AVPLAY output */
+RESULT eServiceExt3::setSlowMotion(int ratio)
+{
+	if (!m_avplay)
+		return -1;
+	if (ratio == 0 || ratio == 1)
+		return unpause();
+	if (!m_playing || m_video.description.empty())
+		return -1;
+	m_pos_ms = positionMs();
+	m_pos_stamp_us = g_get_monotonic_time();
+	endWinding();
+	m_paused = false;
+	m_slow = ratio;
+	send("m" + std::to_string(ratio) + "\n");
+	return 0;
+}
+
+RESULT eServiceExt3::setFastForward(int ratio)
+{
+	if (ratio == 0 || ratio == 1)
+		return unpause();
+	if (!m_playing || !m_pos_valid || m_length_ms <= 0)
+		return -1;
+	if (m_slow)
+		unpause();
+	/* the player winds on the keyframes of the picture; audio only goes by jumps.
+	 * /tmp/ffplayer_no_trick: jumps always, to compare */
+	if (m_trick_ok && !m_video.description.empty() && access("/tmp/ffplayer_no_trick", F_OK) != 0)
+		startTrick(ratio);
+	else
+		startJumps(ratio);
+	return 0;
+}
+
+void eServiceExt3::startTrick(int ratio)
+{
+	m_pos_ms = positionMs();
+	m_pos_stamp_us = g_get_monotonic_time();
+	m_wind_timer->stop();
+	m_wind = ratio;
+	m_wind_jumps = false;
+	m_paused = false;
+	clearSubtitles();
+	eTrace(EXT3_TAG "wind %dx on keyframes from %d ms", ratio, m_pos_ms);
+	send((ratio > 0 ? "f" : "b") + std::to_string(std::abs(ratio)) + "\n");
+}
+
+void eServiceExt3::startJumps(int ratio)
+{
+	m_pos_ms = positionMs();
+	m_pos_stamp_us = g_get_monotonic_time();
+	/* the player does not seek while paused, and ends a winding of its own with c */
+	if (m_paused || (m_wind && !m_wind_jumps))
+		send("c\n");
+	m_paused = false;
+	m_wind = ratio;
+	m_wind_jumps = true;
+	eTrace(EXT3_TAG "wind %dx by jumps from %d ms", ratio, m_pos_ms);
+	/* a seek in a network stream takes longer than in a file */
+	m_wind_timer->start(m_url.find("://") != std::string::npos && m_url.compare(0, 7, "file://") != 0 ? 1000 : 500, false);
+}
+
+void eServiceExt3::jump()
+{
+	if (!m_playing || !m_wind || !m_wind_jumps || m_length_ms <= 0)
+	{
+		endWinding();
+		return;
+	}
+	gint64 now = g_get_monotonic_time();
+	/* the time since the last jump at the speed asked for, what played meanwhile included */
+	int ms = m_pos_ms + (int)((now - m_pos_stamp_us) / 1000) * m_wind;
+	bool end = m_wind > 0 && ms >= m_length_ms - 2000;
+	bool start = m_wind < 0 && ms <= 0;
+	if (end || start)
+	{
+		endWinding();
+		emit(end ? evEOF : evSOF);
+		return;
+	}
+	m_pos_ms = ms;
+	m_pos_stamp_us = now;
+	send("gc" + std::to_string(ms / 1000) + "\n");
+	clearSubtitles();
+}
+
+/* forgets a winding, the player is not told */
+void eServiceExt3::endWinding()
+{
+	m_wind_timer->stop();
+	m_wind = 0;
+	m_wind_jumps = false;
+	m_slow = 0;
+}
 
 RESULT eServiceExt3::pause()
 {
@@ -2155,6 +2405,8 @@ RESULT eServiceExt3::pause()
 		return -1;
 	m_pos_ms = positionMs();
 	m_pos_stamp_us = g_get_monotonic_time();
+	/* a winding of the player ends with the pause, its picture stays */
+	endWinding();
 	m_paused = true;
 	send("p\n");
 	return 0;
@@ -2164,6 +2416,8 @@ RESULT eServiceExt3::unpause()
 {
 	if (!m_playing)
 		return -1;
+	m_pos_ms = m_paused ? m_pos_ms : positionMs();
+	endWinding();
 	m_paused = false;
 	m_pos_stamp_us = g_get_monotonic_time();
 	send("c\n");
@@ -2401,6 +2655,10 @@ RESULT eServiceExt3::selectTrack(unsigned int i)
 	m_br_a_prev = -1; /* another track: the counter starts over */
 	m_br_audio_kbps = -1;
 	setCacheEntry(true, (int)i);
+	/* a live stream that is started again keeps this track, not the one given with the url */
+	for (size_t n = 0; n + 1 < m_player_args.size(); n += 2)
+		if (m_player_args[n] == "-t")
+			m_player_args[n + 1] = std::to_string(i);
 	send("a" + std::to_string(m_audio[i].id) + "\n");
 	return 0;
 }
@@ -2697,6 +2955,8 @@ eServiceExt3Record::eServiceExt3Record(const eServiceReference &ref)
 			f == "-7" ? "cenc_decryption_audio_key" : f == "-0" ? "video_rep_index" : f == "-1" ? "audio_rep_index" : NULL;
 		if (name && playerArgs[i + 1].find('\n') == std::string::npos)
 			m_options += std::string(name) + "=" + playerArgs[i + 1] + "\n";
+		else if (f == "-f" && playerArgs[i + 1].find('\n') == std::string::npos)
+			m_options += playerArgs[i + 1] + "\n"; /* sapp_ffmpeg_option: name=value */
 	}
 	/* the ClearKey keys per KID (--key kid:key of the player): kid=key:kid=key for the DASH (cenc_decryption_keys) and
 	 * MP4 (decryption_keys) demuxers, and for the fMP4 segments of HLS */
