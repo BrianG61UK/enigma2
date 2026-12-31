@@ -9,9 +9,11 @@
 #include <linux/dvb/dmx.h>
 
 #include <lib/base/eerror.h>
+#include <lib/base/ebase.h>
 #include <lib/dvb/demux.h>
 #include <lib/dvb/frontendparms.h>
 #include <lib/dvb/t2mi.h>
+#include <lib/dvb/t2mica.h>
 
 static_assert((int)eT2MIUnpacker::rawPlp == (int)eDVBFrontendParametersSatellite::T2MI_Raw_PLP_Id, "raw PLP id mismatch");
 
@@ -29,15 +31,166 @@ static void t2mi_signal_handler(int)
 {
 }
 
+static const int T2MI_DETECT_MS = 2000;
+static const int T2MI_DETECT_SCRAMBLED_MS = 10000;
+static const size_t T2MI_DETECT_PIDS = 32;
+
+eDVBT2MIDetector::eDVBT2MIDetector():
+	m_fd(-1), m_hash(0), m_waiting_softcam(false), m_timer(eTimer::create(eApp))
+{
+	CONNECT(m_timer->timeout, eDVBT2MIDetector::timeout);
+}
+
+eDVBT2MIDetector::~eDVBT2MIDetector()
+{
+	stop();
+}
+
+int eDVBT2MIDetector::start(iDVBDemux *demux, const std::vector<int> &pids, unsigned long hash)
+{
+	stop();
+	m_notifier = 0;
+	m_probes.clear();
+	m_pids.clear();
+	if (pids.empty())
+		return -1;
+	m_demux = demux;
+	m_hash = hash;
+	m_waiting_softcam = false;
+
+	m_fd = static_cast<eDVBDemux*>(demux)->openDemux();
+	if (m_fd < 0)
+		return -1;
+	::fcntl(m_fd, F_SETFL, O_NONBLOCK);
+	::ioctl(m_fd, DMX_SET_BUFFER_SIZE, T2MI_DEMUX_BUFFER);
+
+	for (std::vector<int>::const_iterator pid = pids.begin(); pid != pids.end() && m_pids.size() < T2MI_DETECT_PIDS; ++pid)
+	{
+		if (m_pids.empty())
+		{
+			struct dmx_pes_filter_params filter;
+			memset(&filter, 0, sizeof(filter));
+			filter.pid = *pid;
+			filter.input = DMX_IN_FRONTEND;
+			filter.output = DMX_OUT_TSDEMUX_TAP;
+			filter.pes_type = DMX_PES_OTHER;
+			filter.flags = DMX_IMMEDIATE_START;
+			if (::ioctl(m_fd, DMX_SET_PES_FILTER, &filter) < 0)
+			{
+				eDebug("[eDVBT2MIDetector] DMX_SET_PES_FILTER pid %04x failed: %m", *pid);
+				stop();
+				return -1;
+			}
+		}
+		else
+		{
+			uint16_t value = *pid;
+			if (::ioctl(m_fd, DMX_ADD_PID, &value) < 0)
+			{
+				eDebug("[eDVBT2MIDetector] DMX_ADD_PID %04x failed: %m", *pid);
+				continue;
+			}
+		}
+		m_pids.push_back(*pid);
+		m_probes.push_back(std::unique_ptr<eT2MIProbe>(new eT2MIProbe(*pid)));
+	}
+	m_descramblers.resize(m_probes.size());
+
+	m_notifier = eSocketNotifier::create(eApp, m_fd, eSocketNotifier::Read);
+	CONNECT(m_notifier->activated, eDVBT2MIDetector::data);
+	m_timer->start(T2MI_DETECT_MS, true);
+	eDebug("[eDVBT2MIDetector] checking %d pids", (int)m_pids.size());
+	return 0;
+}
+
+void eDVBT2MIDetector::releaseSoftcam()
+{
+	m_descramblers.clear();
+}
+
+void eDVBT2MIDetector::stop()
+{
+	m_timer->stop();
+	releaseSoftcam();
+	/* the notifier is only released later, we may be called while it is active */
+	if (m_notifier)
+		m_notifier->stop();
+	if (m_fd >= 0)
+		::close(m_fd);
+	m_fd = -1;
+}
+
+void eDVBT2MIDetector::data(int)
+{
+	uint8_t buffer[188 * 256];
+	for (int round = 0; round < 8; ++round)
+	{
+		ssize_t got = ::read(m_fd, buffer, sizeof(buffer));
+		if (got <= 0)
+			break;
+		for (ssize_t at = 0; at + 188 <= got; at += 188)
+			for (size_t i = 0; i < m_probes.size(); ++i)
+				m_probes[i]->push(buffer + at);
+	}
+
+	bool done = true;
+	for (size_t i = 0; i < m_probes.size(); ++i)
+	{
+		if (m_probes[i]->rejected() || m_probes[i]->raw())
+			continue;
+		done = false;
+		if (m_probes[i]->scrambled() && i < m_descramblers.size() && !m_descramblers[i])
+		{
+			eDebug("[eDVBT2MIDetector] pid %d is scrambled, asking the softcam", m_pids[i]);
+			m_descramblers[i].reset(new eDVBT2MIDescrambler(m_demux, m_pids[i], m_hash));
+			if (!m_waiting_softcam)
+			{
+				m_waiting_softcam = true;
+				m_timer->start(T2MI_DETECT_SCRAMBLED_MS, true);
+			}
+		}
+	}
+	if (done)
+		m_timer->start(0, true); /* nothing left to wait for */
+}
+
+void eDVBT2MIDetector::timeout()
+{
+	stop();
+	for (size_t i = 0; i < m_probes.size(); ++i)
+		eDebug("[eDVBT2MIDetector] pid %d: %s", m_pids[i], !m_probes[i]->plps().empty() ? "stream found"
+			: m_probes[i]->rejected() ? "PES"
+			: m_probes[i]->scrambled() ? "scrambled, nothing recognised" : "nothing recognised");
+	finished();
+}
+
+std::vector<std::pair<int, int> > eDVBT2MIDetector::found() const
+{
+	std::vector<std::pair<int, int> > result;
+	for (size_t i = 0; i < m_probes.size(); ++i)
+	{
+		std::set<int> plps = m_probes[i]->plps();
+		for (std::set<int>::const_iterator plp = plps.begin(); plp != plps.end(); ++plp)
+			result.push_back(std::make_pair(m_pids[i], *plp));
+	}
+	return result;
+}
+
 eDVBT2MIPipe::eDVBT2MIPipe(int pid, int plp):
 	m_pid(pid), m_plp(plp), m_source_fd(-1), m_target_fd(-1), m_stop(false), m_running(false),
-	m_unpacker(pid, plp)
+	m_unpacker(pid, plp), m_messagepump(eApp, 0, "eDVBT2MIPipe")
 {
+	CONNECT(m_messagepump.recv_msg, eDVBT2MIPipe::recvMessage);
 }
 
 eDVBT2MIPipe::~eDVBT2MIPipe()
 {
 	stop();
+}
+
+void eDVBT2MIPipe::recvMessage(const int &)
+{
+	scrambled();
 }
 
 int eDVBT2MIPipe::start(eDVBDemux &source, eDVBDemux &target)
@@ -175,6 +328,7 @@ void eDVBT2MIPipe::thread()
 		{
 			warned_scrambled = true;
 			eDebug("[eDVBT2MIPipe] pid %d is scrambled, waiting for the softcam", m_pid);
+			m_messagepump.send(0);
 		}
 		start += length;
 		fill -= start;
