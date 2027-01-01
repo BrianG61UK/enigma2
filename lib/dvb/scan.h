@@ -7,6 +7,7 @@
 #include <dvbsi++/program_association_section.h>
 #include <dvbsi++/program_map_section.h>
 
+#include <lib/base/ebase.h>
 #include <lib/dvb/idemux.h>
 #include <lib/dvb/esection.h>
 #include <lib/dvb/db.h>
@@ -104,9 +105,11 @@ private:
 	int sameChannel(iDVBFrontendParameters *ch1, iDVBFrontendParameters *ch2, bool exact=false) const;
 
 	void channelDone();
+	eDVBNamespace streamNamespace(eDVBNamespace dvbnamespace, eTransportStreamID tsid, eOriginalNetworkID onid);
 
 		/* looking for T2-MI and TS-in-PID streams on a satellite transponder */
 	eDVBT2MIDetector *m_t2mi_detector;
+	bool m_find_streams;
 	bool m_t2mi_probing;
 	bool m_t2mi_carrier; /* the current transponder carries further streams */
 	std::set<int> m_t2mi_candidates, m_t2mi_av_candidates;
@@ -114,6 +117,15 @@ private:
 	bool startT2MIDetection();
 	void t2miDetected();
 	void addT2MIChannels();
+
+		/* inner streams of a scrambled outer PID have no CA information */
+	void addStreamCAIDs();
+
+		/* the inner demux may still hold data of the previous stream */
+	ePtr<eTimer> m_flush_timer;
+	int m_flush_ticks, m_flush_stall;
+	long m_flush_written;
+	void flushCheck();
 
 	sigc::signal<void(int)> m_event;
 	RESULT processSDT(eDVBNamespace dvbnamespace, const ServiceDescriptionSection &sdt);
@@ -138,6 +150,8 @@ public:
 
 	enum { evtUpdate, evtNewService, evtFinish, evtFail };
 	RESULT connectEvent(const sigc::slot<void(int)> &event, ePtr<eConnection> &connection);
+		/* for scans on a tuner which is in use, which must not probe PIDs or tune elsewhere */
+	void disableStreamDetection() { m_find_streams = false; }
 	void insertInto(iDVBChannelList *db, bool backgroundscanresult=false);
 
 	void getStats(int &transponders_done, int &transponders_total, int &services);

@@ -28,6 +28,9 @@ public:
 	int start(eDVBDemux &source, eDVBDemux &target);
 	void stop();
 
+	/* bytes of the inner stream handed to the demux so far */
+	long written() const { return m_written; }
+
 	bool matches(int pid, int plp) const { return pid == m_pid && plp == m_plp; }
 
 	/* the PID arrived scrambled, emitted once in the main thread */
@@ -41,6 +44,7 @@ private:
 	int m_pid, m_plp;
 	int m_source_fd, m_target_fd;
 	std::atomic<bool> m_stop;
+	std::atomic<long> m_written;
 	bool m_running;
 	eT2MIUnpacker m_unpacker;
 	eFixedMessagePump<int> m_messagepump;

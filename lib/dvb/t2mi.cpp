@@ -177,7 +177,7 @@ std::vector<std::pair<int, int> > eDVBT2MIDetector::found() const
 }
 
 eDVBT2MIPipe::eDVBT2MIPipe(int pid, int plp):
-	m_pid(pid), m_plp(plp), m_source_fd(-1), m_target_fd(-1), m_stop(false), m_running(false),
+	m_pid(pid), m_plp(plp), m_source_fd(-1), m_target_fd(-1), m_stop(false), m_written(0), m_running(false),
 	m_unpacker(pid, plp), m_messagepump(eApp, 0, "eDVBT2MIPipe")
 {
 	CONNECT(m_messagepump.recv_msg, eDVBT2MIPipe::recvMessage);
@@ -262,6 +262,9 @@ bool eDVBT2MIPipe::writeAll(const uint8_t *data, size_t len)
 		{
 			data += written;
 			len -= written;
+				/* saturates, only the first megabytes are of interest */
+			if (m_written < 0x40000000)
+				m_written += written;
 			continue;
 		}
 		if (written < 0 && errno != EAGAIN && errno != EINTR && errno != EBUSY)
