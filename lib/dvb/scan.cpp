@@ -109,7 +109,7 @@ bool eDVBScan::startT2MIDetection()
 		return false;
 	if (parm.t2mi_plp_id != (int)eDVBFrontendParametersSatellite::No_T2MI_PLP_Id)
 		return false;
-	if (!m_find_streams)
+	if (!m_find_streams || !eConfigManager::getConfigBoolValue("config.misc.scan_detect_streams"))
 		return false;
 
 	bool have_av = false;
@@ -139,6 +139,34 @@ bool eDVBScan::startT2MIDetection()
 		return false;
 	m_t2mi_probing = true;
 	return true;
+}
+
+/*
+ * A TS-in-PID stream can be a cut down multiplex whose SDT still describes all
+ * services of the full one. Only those in the PAT are carried.
+ */
+void eDVBScan::removeAbsentServices()
+{
+	eDVBFrontendParametersSatellite parm;
+	if (m_pat_sids.empty() || !m_ch_current || m_ch_current->getDVBS(parm)
+		|| parm.t2mi_plp_id != (int)eDVBFrontendParametersSatellite::T2MI_Raw_PLP_Id)
+		return;
+
+	for (std::map<eServiceReferenceDVB, ePtr<eDVBService> >::iterator it = m_new_services.begin();
+		it != m_new_services.end();)
+	{
+		eDVBChannelID chid;
+		it->first.getChannelID(chid);
+		if (!(chid == m_chid_current) || m_pat_sids.count(it->first.getServiceID().get()))
+		{
+			++it;
+			continue;
+		}
+		SCAN_eDebug("[eDVBScan] SID %04x not added, the SDT names it but the PAT does not carry it",
+			it->first.getServiceID().get());
+		m_new_services.erase(it++);
+		m_last_service = m_new_services.end();
+	}
 }
 
 /*
@@ -395,6 +423,7 @@ RESULT eDVBScan::nextChannel()
 	m_ready = 0;
 
 	m_pat_tsid = eTransportStreamID();
+	m_pat_sids.clear();
 
 	if (m_t2mi_detector)
 		m_t2mi_detector->stop();
@@ -513,6 +542,8 @@ RESULT eDVBScan::startFilter()
 				const ProgramAssociationSection &pat = **i;
 				ProgramAssociationConstIterator program = pat.getPrograms()->begin();
 				for (; program != pat.getPrograms()->end(); ++program)
+					m_pat_sids.insert((*program)->getProgramNumber());
+				for (program = pat.getPrograms()->begin(); program != pat.getPrograms()->end(); ++program)
 					m_pmts_to_read.insert(std::pair<unsigned short, service>((*program)->getProgramNumber(), service((*program)->getProgramMapPid())));
 			}
 			m_PMT = new eTable<ProgramMapSection>;
@@ -1053,6 +1084,14 @@ eDVBNamespace eDVBScan::streamNamespace(eDVBNamespace dvbnamespace, eTransportSt
 	return candidate;
 }
 
+/* a stream carried inside a PID of a satellite transponder */
+static bool isInnerStream(iDVBFrontendParameters *feparm)
+{
+	eDVBFrontendParametersSatellite parm;
+	return feparm && !feparm->getDVBS(parm)
+		&& parm.t2mi_plp_id != (int)eDVBFrontendParametersSatellite::No_T2MI_PLP_Id;
+}
+
 void eDVBScan::channelDone()
 {
 	if (m_ready & validSDT && (!(m_flags & scanOnlyFree) || !m_pmt_running))
@@ -1128,16 +1167,32 @@ void eDVBScan::channelDone()
 		m_ready &= ~validVCT;
 	}
 
+		/* the NIT of an inner stream is that of its source, not of this satellite */
+	if (m_ready & validNIT && isInnerStream(m_ch_current))
+	{
+		SCAN_eDebug("[eDVBScan] ignoring the NIT of a T2-MI/TS stream");
+		m_ready &= ~validNIT;
+	}
+
 	if (m_ready & validNIT)
 	{
 		int system;
 		std::list<ePtr<iDVBFrontendParameters> > m_ch_toScan_backup;
 		m_ch_current->getSystem(system);
 		SCAN_eDebug("[eDVBScan] dumping NIT");
+		size_t kept = 0;
 		if (m_flags & clearToScanOnFirstNIT)
 		{
 			m_ch_toScan_backup = m_ch_toScan;
 			m_ch_toScan.clear();
+				/* no NIT names the streams found inside a PID, keep them */
+			for (std::list<ePtr<iDVBFrontendParameters> >::iterator it = m_ch_toScan_backup.begin();
+				it != m_ch_toScan_backup.end(); ++it)
+				if (isInnerStream(*it))
+				{
+					m_ch_toScan.push_back(*it);
+					++kept;
+				}
 		}
 		std::vector<NetworkInformationSection*>::const_iterator i;
 		for (i = m_NIT->getSections().begin(); i != m_NIT->getSections().end(); ++i)
@@ -1379,7 +1434,7 @@ void eDVBScan::channelDone()
 			*/
 		if (m_flags & clearToScanOnFirstNIT)
 		{
-			if (m_ch_toScan.empty())
+			if (m_ch_toScan.size() == kept)
 			{
 				eWarning("[eDVBScan] clearToScanOnFirstNIT was set, but NIT is invalid. Refusing to stop scan.");
 				m_ch_toScan = m_ch_toScan_backup;
@@ -1593,6 +1648,7 @@ void eDVBScan::channelDone()
 		eWarning("[eDVBScan] the current channel's ID was not corrected - not adding channel.");
 	else
 	{
+		removeAbsentServices();
 		addStreamCAIDs();
 		addKnownGoodChannel(m_chid_current, m_ch_current);
 		if (m_chid_current)
